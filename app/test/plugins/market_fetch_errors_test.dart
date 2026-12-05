@@ -104,9 +104,9 @@ void main() {
           localSafeModeProvider.overrideWithValue(false),
           dshfindMarketFetcherProvider.overrideWithValue(() async {
             attempts++;
-            return fetchDshfindMarket(
-              get: (url, {etag}) => HttpOverrides.runZoned(
-                () => fetchMarketFile(url, etag: etag),
+            return MarketCatalog(
+              await HttpOverrides.runZoned(
+                () => fetchMarketIndex(Uri.parse(dshfindIndexUrl)),
                 createHttpClient: _Overrides(const HandshakeException('Handshake error in client')).createHttpClient,
               ),
             );
