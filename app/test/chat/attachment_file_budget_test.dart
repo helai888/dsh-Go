@@ -47,7 +47,7 @@ final class _File extends PlatformFile {
   @override
   Future<Uint8List> readAsBytes() async {
     wholeReads++;
-    throw StateError('Whole-file reads bypass the budget');
+    throw StateError('Whole-file reads bypass the staging copy');
   }
 
   @override
@@ -122,6 +122,12 @@ void main() {
   late FilePickerPlatform original;
   late _Picker picker;
 
+  setUpAll(() async {
+    // Picks are staged on disk now; keep the staging area in a temp dir.
+    final dir = await Directory.systemTemp.createTemp('dsh-attachment-staging');
+    attachmentStagingRoot = () async => dir;
+  });
+
   setUp(() {
     original = FilePickerPlatform.instance;
     picker = _Picker();
@@ -138,17 +144,18 @@ void main() {
     final result = await device.pickFiles(limit: 2);
 
     expect(result.attachments.map((a) => a.name), ['before.txt', 'after.txt']);
-    expect(result.attachments.map((a) => a.bytes.toList()), [
-      [1, 2, 3],
-      [1, 2, 3],
-    ]);
+    for (final a in result.attachments) {
+      expect(a.isStaged, isTrue);
+      expect(a.bytes, isNull);
+      expect((await a.readBytes()).toList(), [1, 2, 3]);
+    }
     expect(result.problem, appL10n.stateShareReadFailed(unreadable.name));
     expect(unreadable.consumed, 2);
     expect(unreadable.closed, isTrue);
     expect(unreadable.wholeReads, 0);
   });
 
-  test('failed partial read leaves its message budget for a later file', () async {
+  test('failed partial read does not block a later file', () async {
     final unreadable = _File('unreadable.txt', [
       Uint8List.fromList([1, 2]),
     ], failure: const FileSystemException('read interrupted'));
@@ -163,15 +170,19 @@ void main() {
   });
 
   test('first rejection remains visible after a later file read failure', () async {
-    final large = _File('large.zip', const [], reportedLength: maxFileBytes + 1);
+    final image = _File('photo.bin', [
+      Uint8List.fromList(_png.take(3).toList()),
+      Uint8List.fromList(_png.skip(3).toList()),
+      Uint8List(_mib),
+    ], reportedLength: 21 * _mib);
     final unreadable = _File('unreadable.txt', const [], failure: const FileSystemException('cannot open'));
-    picker.selected = [large, unreadable, _small('good.txt')];
+    picker.selected = [image, unreadable, _small('good.txt')];
 
     final result = await device.pickFiles();
 
     expect(result.attachments.single.name, 'good.txt');
-    expect(result.problem, appL10n.stateAttachmentFileLimit(large.name));
-    expect(large.streams, 0);
+    expect(result.problem, appL10n.stateAttachmentImageLimit(image.name));
+    expect(image.consumed, _png.length);
     expect(unreadable.closed, isTrue);
   });
 
@@ -216,83 +227,66 @@ void main() {
     expect(unreadable.closed, isTrue);
   });
 
-  test('known oversize is rejected before opening, while later valid files survive', () async {
-    // 500 MiB is metadata only. The fixture would yield at most 1 MiB.
+  test('a file whose metadata claims 500 MiB is staged by its real size', () async {
+    // Metadata can no longer refuse a file; the staged copy measures the
+    // truth (here 1 MiB) and the draft holds the file, not bytes.
     final large = _File('video.mp4', _megabytes(1), reportedLength: 500 * _mib);
     final good = _small('notes.txt');
     picker.selected = [large, good];
     final result = await device.pickFiles();
-    expect(result.attachments.map((a) => a.name), ['notes.txt']);
-    expect(result.problem, appL10n.stateAttachmentFileLimit(large.name));
-    expect(large.streams, 0);
+    expect(result.attachments.map((a) => a.name), ['video.mp4', 'notes.txt']);
+    expect(result.problem, isNull);
+    expect(result.attachments.first.size, _mib);
+    expect(result.attachments.first.isStaged, isTrue);
     expect(large.wholeReads, 0);
   });
 
-  for (final reported in <int?>[null, 0, 1, maxFileBytes]) {
-    test('unknown or stale size $reported still stops at the first oversized chunk', () async {
-      final file = _File('export.zip', _megabytes(maxFileBytes ~/ _mib + 1), reportedLength: reported);
-      picker.selected = [file];
-      final result = await device.pickFiles();
-      expect(result.attachments, isEmpty);
-      expect(result.problem, appL10n.stateAttachmentFileLimit(file.name));
-      expect(file.consumed, maxFileBytes + _mib);
-      expect(file.closed, isTrue);
-      expect(file.wholeReads, 0);
-    });
-  }
-
-  test('one oversized upstream chunk is rejected and the tail is never requested', () async {
+  test('one chunk past the old per-file cap is staged whole', () async {
     final file = _File('single.bin', [Uint8List(maxFileBytes + 1), Uint8List(1)]);
     picker.selected = [file];
     final result = await device.pickFiles();
-    expect(result.attachments, isEmpty);
-    expect(file.emitted, 1);
-    expect(file.closed, isTrue);
+    expect(result.problem, isNull);
+    final a = result.attachments.single;
+    expect(a.size, maxFileBytes + 2);
+    expect(a.bytes, isNull);
+    expect(a.isStaged, isTrue);
+    expect(await File(a.path!).length(), maxFileBytes + 2);
+    expect(file.wholeReads, 0);
   });
 
-  test('a multi-file pick stops at the message byte budget', () async {
-    // 150 MiB each with known sizes: two fit (300 MiB), the third would pass 400 MiB.
-    final files = [
-      for (var i = 0; i < 3; i++) _File('part$i.bin', _megabytes(150), reportedLength: 150 * _mib),
-    ];
+  test('a multi-file pick is not stopped by the old message byte budget', () async {
+    final files = [for (var i = 0; i < 3; i++) _File('part$i.bin', _megabytes(3), reportedLength: 150 * _mib)];
     picker.selected = files;
     final result = await device.pickFiles();
-    expect(result.attachments.map((a) => a.name), ['part0.bin', 'part1.bin']);
-    expect(result.problem, appL10n.stateAttachmentTotalLimit);
-    expect(files[2].streams, 0);
+    expect(result.attachments.map((a) => a.name), ['part0.bin', 'part1.bin', 'part2.bin']);
+    expect(result.problem, isNull);
   });
 
-  test('bytes already in the tray count before another file is opened', () async {
-    final file = _File('tail.bin', _megabytes(150), reportedLength: 150 * _mib);
+  test('bytes already in the tray no longer block another pick', () async {
+    final file = _File('tail.bin', _megabytes(3), reportedLength: 150 * _mib);
     picker.selected = [file];
     final result = await device.pickFiles(heldBytes: maxMessageBytes - 100 * _mib);
-    expect(result.attachments, isEmpty);
-    expect(result.problem, appL10n.stateAttachmentTotalLimit);
-    expect(file.streams, 0);
+    expect(result.attachments.single.name, 'tail.bin');
+    expect(result.problem, isNull);
+    expect(file.streams, 1);
   });
 
-  test('a streamed aggregate overflow reports the total-size limit', () async {
-    // Unknown length, so the guard fires while streaming, not on metadata.
-    final file = _File('extra.bin', _megabytes(20));
-    picker.selected = [file];
-    final result = await device.pickFiles(heldBytes: maxMessageBytes - 10 * _mib);
-    expect(result.attachments, isEmpty);
-    expect(result.problem, appL10n.stateAttachmentTotalLimit);
-    expect(file.closed, isTrue);
-  });
-
-  test('split image signature applies 20 MiB before retaining the offending chunk', () async {
+  test('split image signature stops the copy shortly past 20 MiB', () async {
     final file = _File('misleading.bin', [
       Uint8List.fromList(_png.take(3).toList()),
       Uint8List.fromList(_png.skip(3).toList()),
-      ..._megabytes(21),
+      ..._megabytes(30),
     ]);
     picker.selected = [file];
     final result = await device.pickFiles();
     expect(result.attachments, isEmpty);
     expect(result.problem, appL10n.stateAttachmentImageLimit(file.name));
-    expect(file.consumed, maxImageBytes + _png.length);
+    // The stream stops early: nowhere near the full 30 MiB is consumed, and
+    // the partial staged copy is deleted again.
+    expect(file.consumed, lessThan(30 * _mib));
     expect(file.closed, isTrue);
+    final staged = await (await stagingDirectory()).list().toList();
+    expect(staged.where((e) => e.path.endsWith('misleading.bin')), isEmpty);
   });
 
   test('known image size over 20 MiB is refused as soon as its true prefix is known', () async {
@@ -308,12 +302,12 @@ void main() {
     expect(file.closed, isTrue);
   });
 
-  test('normal file named png retains the 200 MiB allowance and accepts its exact boundary', () async {
-    final file = _File('not-an-image.png', _megabytes(maxFileBytes ~/ _mib), reportedLength: maxFileBytes);
+  test('a non-image file named png is staged as a file, not an image', () async {
+    final file = _File('not-an-image.png', _megabytes(3), reportedLength: maxFileBytes);
     picker.selected = [file];
     final result = await device.pickFiles();
     expect(result.problem, isNull);
-    expect(result.attachments.single.size, maxFileBytes);
+    expect(result.attachments.single.size, 3 * _mib);
     expect(result.attachments.single.isImage, isFalse);
   });
 
@@ -326,14 +320,14 @@ void main() {
     expect(result.attachments.single.mediaType, 'image/png');
   });
 
-  test('bad files do not consume capacity and the first issue survives later overflow', () async {
-    final large = _File('large.zip', const [], reportedLength: maxFileBytes + 1);
+  test('bad files do not consume capacity and the first issue survives', () async {
+    final image = _File('photo.bin', [Uint8List.fromList(_png)], reportedLength: 21 * _mib);
     final empty = _File('empty.txt', const []);
     final extra = _small('not-read.txt');
-    picker.selected = [large, empty, _small('a.txt'), _small('b.txt'), extra];
+    picker.selected = [image, empty, _small('a.txt'), _small('b.txt'), extra];
     final result = await device.pickFiles(limit: 2);
     expect(result.attachments.map((a) => a.name), ['a.txt', 'b.txt']);
-    expect(result.problem, appL10n.stateAttachmentFileLimit(large.name));
+    expect(result.problem, appL10n.stateAttachmentImageLimit(image.name));
     expect(extra.streams, 0);
   });
 
@@ -358,22 +352,32 @@ void main() {
     expect(cancelled.problem, isNull);
   });
 
-  testWidgets('composer keeps a good pick and shows the first pre-read rejection', (tester) async {
-    final large = _File('video.mp4', const [], reportedLength: 500 * _mib);
+  test('discarding a draft attachment deletes its staged file', () async {
+    picker.selected = [_small('gone.txt')];
+    final result = await device.pickFiles();
+    final a = result.attachments.single;
+    final file = File(a.path!);
+    expect(await file.exists(), isTrue);
+    await discardDraftFiles([a]);
+    expect(await file.exists(), isFalse);
+  });
+
+  testWidgets('composer accepts a pick whose metadata claims 500 MiB', (tester) async {
+    final large = _File('video.mp4', _megabytes(1), reportedLength: 500 * _mib);
     picker.selected = [large, _small('small.txt')];
     await _screen(tester, ChatHarness(session: 's1'));
     await _choose(tester);
     expect(find.text('small.txt'), findsOneWidget);
-    expect(find.text(appL10n.stateAttachmentFileLimit(large.name)), findsOneWidget);
-    expect(large.streams, 0);
+    expect(find.text('video.mp4'), findsOneWidget);
+    expect(large.streams, 1);
   });
 
   testWidgets('composer shows rejection even when no attachments were accepted', (tester) async {
-    final large = _File('video.mp4', const [], reportedLength: 500 * _mib);
-    picker.selected = [large];
+    final image = _File('photo.bin', [Uint8List.fromList(_png)], reportedLength: 21 * _mib);
+    picker.selected = [image];
     await _screen(tester, ChatHarness(session: 's1'));
     await _choose(tester);
-    expect(find.text(appL10n.stateAttachmentFileLimit(large.name)), findsOneWidget);
+    expect(find.text(appL10n.stateAttachmentImageLimit(image.name)), findsOneWidget);
   });
 
   testWidgets('composer passes its remaining capacity before the next file is read', (tester) async {
