@@ -102,11 +102,13 @@ void main() {
           marketDisclaimerProvider.overrideWithBuild((ref, notifier) => true),
           activeConnectionProvider.overrideWithValue(AsyncData(fakeHost(client))),
           localSafeModeProvider.overrideWithValue(false),
-          marketIndexFetcherProvider.overrideWithValue((url) async {
+          dshfindMarketFetcherProvider.overrideWithValue(() async {
             attempts++;
-            return HttpOverrides.runZoned(
-              () => fetchMarketIndex(url),
-              createHttpClient: _Overrides(const HandshakeException('Handshake error in client')).createHttpClient,
+            return fetchDshfindMarket(
+              get: (url, {etag}) => HttpOverrides.runZoned(
+                () => fetchMarketFile(url, etag: etag),
+                createHttpClient: _Overrides(const HandshakeException('Handshake error in client')).createHttpClient,
+              ),
             );
           }),
         ],
