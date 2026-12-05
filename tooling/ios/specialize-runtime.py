@@ -108,6 +108,10 @@ DIAGNOSTIC_EDITS = {
     ),
     'node_modules/@deepseek-ai/dsh-plugin-manager/lib/index.js': (
         ('鸿蒙本机不支持安装、更新或卸载插件包', 'iOS 本机不支持安装、更新或卸载插件包'),
+        ('鸿蒙本机仅支持注册表中的纯 JS 插件与 HTTPS 插件归档（.tgz 直链、GitHub 仓库或 release 链接）；本地路径和 Git 克隆请交给已连接的电脑安装。',
+         'iOS 本机仅支持注册表中的纯 JS 插件与 HTTPS 插件归档（.tgz 直链、GitHub 仓库或 release 链接）；本地路径和 Git 克隆请交给已连接的电脑安装。'),
+        ('鸿蒙本机仅支持注册表纯 JS 包与 HTTPS 插件归档，不运行安装脚本；其他包请交给已连接的电脑安装。',
+         'iOS 本机仅支持注册表纯 JS 包与 HTTPS 插件归档，不运行安装脚本；其他包请交给已连接的电脑安装。'),
     ),
     'node_modules/@deepseek-ai/dsh-plugin-manager/lib/types/operations.js': (
         ('鸿蒙本机不支持安装、更新或卸载插件包', 'iOS 本机不支持安装、更新或卸载插件包'),
