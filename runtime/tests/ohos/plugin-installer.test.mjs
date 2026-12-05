@@ -209,6 +209,111 @@ test('archive with an unbundled dependency is refused without publishing', async
   tx.finish(false);
 });
 
+function tarTree(prefix, files) {
+  return gzipSync(Buffer.concat([...Object.entries(files).flatMap(([name, text]) => {
+    const body = Buffer.from(text), header = Buffer.alloc(512);
+    header.write(prefix + name);
+    for (const [off, len, value] of [[100, 8, 0o600], [108, 8, 0], [116, 8, 0], [124, 12, body.length], [136, 12, 0]])
+      header.write(value.toString(8).padStart(len - 1, '0') + '\0', off, len);
+    header.fill(32, 148, 156); header.write('0', 156); header.write('ustar\0', 257); header.write('00', 263);
+    header.write(header.reduce((a, b) => a + b, 0).toString(8).padStart(6, '0') + '\0 ', 148, 8);
+    return [header, body, Buffer.alloc((512 - body.length % 512) % 512)];
+  }), Buffer.alloc(1024)]));
+}
+
+async function gitFixture(t) {
+  const dir = await mkdtemp(join(tmpdir(), 'ohos-git-installer-'));
+  t.after(async () => { await rm(dir, { recursive: true, force: true }); });
+  await writeFile(join(dir, 'package.json'), JSON.stringify({ name: 'profile', dependencies: {} }));
+  return dir;
+}
+
+const spicySpec = 'git+https://github.com/kingcharleslzy-ai/DSH-Spicy.git#009a159b2dd6feb8e1e8cdbd36d82d55adb6a56f';
+const spicyAsset = 'https://github.com/kingcharleslzy-ai/DSH-Spicy/releases/download/v3.1.3/dsh-qwen-studio-3.1.3.tgz';
+
+function spicyFetch() {
+  const manifest = { name: 'dsh-qwen-studio', version: '3.1.3', main: 'lib/index.js',
+    dsh: { bundle: { patch: 'cordis.patch.yml' } } };
+  const bytes = tar({ 'package.json': JSON.stringify(manifest),
+    'lib/index.js': 'module.exports = 3;', 'cordis.patch.yml': '[]\n' });
+  const asset = name => ({ name, browser_download_url:
+    `https://github.com/kingcharleslzy-ai/DSH-Spicy/releases/download/v3.1.3/${name}` });
+  return async url => {
+    if (url.endsWith('/git/matching-refs/tags?per_page=100')) return new Response(JSON.stringify([
+      { ref: 'refs/tags/v3.1.3', object: { sha: 'b'.repeat(40), type: 'tag' } }]));
+    if (url.endsWith(`/git/tags/${'b'.repeat(40)}`)) return new Response(JSON.stringify(
+      { object: { sha: '009a159b2dd6feb8e1e8cdbd36d82d55adb6a56f', type: 'commit' } }));
+    if (url.endsWith('/releases/tags/v3.1.3')) return new Response(JSON.stringify(
+      { tag_name: 'v3.1.3', assets: [asset('dsh-qwen-studio.tgz'), asset('dsh-qwen-studio-3.1.3.tgz')] }));
+    if (url.includes('/contents/package.json')) return new Response(JSON.stringify(
+      { content: Buffer.from(JSON.stringify({ name: 'dsh-qwen-studio', version: '3.1.3' })).toString('base64') }));
+    if (url === spicyAsset) return new Response(bytes);
+    return new Response('', { status: 404 });
+  };
+}
+
+test('installs a git+https GitHub spec through the release matching its pinned commit', async t => {
+  const dir = await gitFixture(t);
+  const tx = beginTransaction(dir);
+  const result = await runProfileOperation({ dir }, ['add', spicySpec, '--save-exact'],
+    { ...opts(spicyFetch()), hostPackages: new Map() });
+  assert.equal(result.exitCode, 0, result.output);
+  assert.equal(JSON.parse(await readFile(join(dir, 'package.json'))).dependencies['dsh-qwen-studio'], '3.1.3');
+  tx.finish(true);
+  const target = await selected(dir, 'dsh-qwen-studio');
+  assert.match(await readFile(join(target, 'lib/index.js'), 'utf8'), /3/);
+  const lock = JSON.parse(await readFile(join(target, '../../..', 'lock.json')));
+  assert.equal(lock.nodes[0].resolved, spicyAsset);
+});
+
+function codeloadFetch(manifest, files) {
+  const bytes = tarTree('r-1.2.0/', { 'package.json': JSON.stringify(manifest), ...files });
+  return async url => {
+    if (url === 'https://codeload.github.com/o/r/tar.gz/v1.2.0') return new Response(bytes);
+    return new Response('', { status: 404 });
+  };
+}
+
+test('installs a git+https spec from the codeload source tree when no release matches', async t => {
+  const dir = await gitFixture(t), host = join(dir, 'host-core/node_modules/core');
+  await mkdir(host, { recursive: true });
+  await writeFile(join(host, 'package.json'), JSON.stringify({ name: 'core', version: '1.0.0' }));
+  await writeFile(join(host, 'index.js'), 'module.exports = { singleton: true };');
+  const fetchImpl = codeloadFetch(
+    { name: 'r', version: '1.2.0', main: 'lib/main.js', peerDependencies: { core: '^1' } },
+    { 'lib/main.js': "module.exports = require('core');" });
+  const hostPackages = new Map([['core', { version: '1.0.0', packageDir: host }]]);
+  const tx = beginTransaction(dir);
+  const result = await runProfileOperation({ dir }, ['add', 'git+https://github.com/o/r.git#v1.2.0'],
+    { ...opts(fetchImpl), hostPackages });
+  assert.equal(result.exitCode, 0, result.output);
+  assert.equal(JSON.parse(await readFile(join(dir, 'package.json'))).dependencies.r, '1.2.0');
+  tx.finish(true);
+  const target = await selected(dir, 'r');
+  assert.match(await readFile(join(target, 'lib/main.js'), 'utf8'), /require\('core'\)/);
+  const lock = JSON.parse(await readFile(join(target, '../../..', 'lock.json')));
+  assert.equal(lock.nodes[0].resolved, 'https://codeload.github.com/o/r/tar.gz/v1.2.0');
+  assert.equal(lock.nodes[0].peers.core.type, 'host');
+});
+
+test('refuses a git source tree that needs install scripts or unbundled dependencies', async t => {
+  const dir = await gitFixture(t);
+  for (const [manifest, pattern] of [
+    [{ name: 'r', version: '1.2.0', main: 'lib/main.js', scripts: { install: 'node build.js' } }, /install scripts/],
+    [{ name: 'r', version: '1.2.0', main: 'lib/main.js', dependencies: { nope: '1' } }, /not bundled/],
+    [{ name: 'r', version: '1.2.0', main: 'lib/missing.js' }, /not present in the source tree/],
+  ]) {
+    const tx = beginTransaction(dir);
+    const result = await runProfileOperation({ dir }, ['add', 'git+https://github.com/o/r.git#v1.2.0'],
+      { ...opts(codeloadFetch(manifest, { 'lib/main.js': 'module.exports = 1;' })), hostPackages: new Map() });
+    assert.equal(result.exitCode, 1, JSON.stringify(manifest));
+    assert.match(result.output, pattern);
+    tx.finish(false);
+  }
+  assert.deepEqual(JSON.parse(await readFile(join(dir, 'package.json'))).dependencies, {});
+  assert.deepEqual(await readdir(join(dir, '.plugin-manager/ohos/generations')), []);
+});
+
 test('tampered download and cancellation mid-download restore the entire attempt', async t => {
   const dir = await fixture(t);
   const original = packages({ root: { '1.0.0': { files: { 'index.js': 'module.exports = 1;' } } } });
