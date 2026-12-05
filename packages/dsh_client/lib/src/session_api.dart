@@ -509,6 +509,35 @@ class DshClient {
     return FileReceipt(asString(value['receiptId']) ?? '', FileAttachment.fromJson(value['file']));
   }
 
+  /// Stages a file for a later prompt from a byte stream of known [length]
+  /// (a file staged on disk), without ever holding the whole file in memory.
+  ///
+  /// Past [_maxInlineUploadBytes] the body goes through the Host's raw-byte
+  /// route streamed end to end, and a Host without that route refuses it,
+  /// exactly like [uploadFile]. At or under the bound the stream is
+  /// collected once and handed to [uploadFile] — a stream can be heard only
+  /// once, so trying the route first would leave nothing for its fallback.
+  Future<FileReceipt> uploadFileStreamed(
+    String sessionId,
+    Stream<List<int>> body, {
+    required int length,
+    String? name,
+    void Function(int sent)? onProgress,
+  }) async {
+    if (length > _maxInlineUploadBytes) {
+      final streamed = await _uploadFileBinaryStreamed(sessionId, body, length: length, name: name, onProgress: onProgress);
+      if (streamed != null) return streamed;
+      throw const DshProtocolException(
+        'Host has no streaming file upload route; a file this large cannot be staged inline',
+      );
+    }
+    final builder = BytesBuilder(copy: false);
+    await for (final chunk in body) {
+      builder.add(chunk);
+    }
+    return uploadFile(sessionId, builder.takeBytes(), name: name);
+  }
+
   /// The streamed route's receipt, or null when this carrier or Host lacks it.
   Future<FileReceipt?> _uploadFileBinary(String sessionId, List<int> bytes, {String? name}) async {
     if (_streamedUploadMissing) return null;
@@ -524,6 +553,39 @@ class DshClient {
       // can be slow; do not cut a large file off at the 2 min request default.
       timeout: const Duration(minutes: 10),
     );
+    return _binaryReceipt(response);
+  }
+
+  /// [_uploadFileBinary] with a streamed request body: the bytes are pulled
+  /// from [body] as the socket drains them, never buffered whole.
+  Future<FileReceipt?> _uploadFileBinaryStreamed(
+    String sessionId,
+    Stream<List<int>> body, {
+    required int length,
+    String? name,
+    void Function(int sent)? onProgress,
+  }) async {
+    if (_streamedUploadMissing) return null;
+    final carrier = this.carrier;
+    if (carrier is! DshHttpCarrier) return null;
+    final response = await carrier.connection.postStream(
+      _fileUploadBinaryPath,
+      body,
+      length: length,
+      query: {'sessionId': sessionId, 'name': ?name},
+      followRedirects: false,
+      maxResponseBytes: 64 * 1024,
+      // Uploading competes with the turn's own traffic, and a remote tunnel
+      // can be slow; do not cut a large file off at the 2 min request default.
+      timeout: const Duration(minutes: 10),
+      onProgress: onProgress,
+    );
+    return _binaryReceipt(response);
+  }
+
+  /// A binary-upload response as a receipt; null when the Host predates the
+  /// route (404), which later uploads remember and skip.
+  FileReceipt? _binaryReceipt(DshHttpResponse response) {
     // A Host from before the route answers 404: use the inline fallback.
     if (response.statusCode == 404) {
       _streamedUploadMissing = true;
