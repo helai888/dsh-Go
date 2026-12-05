@@ -1,16 +1,33 @@
 --- a/node_modules/@deepseek-ai/dsh-plugin-manager/lib/index.js
 +++ b/node_modules/@deepseek-ai/dsh-plugin-manager/lib/index.js
-@@ -22,6 +22,9 @@
- const OHOS_PLUGIN_INSTALL_MESSAGE = "[OHOS_PLUGIN_INSTALL_UNAVAILABLE] 鸿蒙本机不支持安装、更新或卸载插件包；可启停随包插件，或连接电脑管理插件。";
+@@ -24,6 +24,9 @@
  function requirePackageManager() {
  	if (process.platform === "openharmony") throw Object.assign(new Error(OHOS_PLUGIN_INSTALL_MESSAGE), { code: "ERR_OHOS_PLUGIN_INSTALL_UNAVAILABLE" });
-+}
+ }
 +function ohosPluginPackages() {
 +	return process.platform === "openharmony" ? globalThis[Symbol.for("dsh.go.ohos.plugins")] : void 0;
- }
++}
  //#region lib/types/bundle-detail.js
  /**
-@@ -715,6 +718,8 @@
+ * Detail documents of profile bundles: an installed bundle's `meta.detail` file or README from its directory, and an
+@@ -126,6 +129,7 @@
+ };
+ /** A tarball, on disk or over HTTP. */
+ const TARBALL_SPEC = /\.(?:tgz|tar\.gz)(?:#.*)?$/i;
++const GITHUB_RELEASE_PAGE = /^https?:\/\/github\.com\/[^/]+\/[^/]+\/releases\/tag\/[^/#]+(?:#.*)?$/i;
+ /** An npm package name: lowercase URL-safe segments, an optional scope, no leading dot or underscore. */
+ const PACKAGE_NAME = /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/;
+ const PACKAGE_NAME_MAX_LENGTH = 214;
+@@ -181,7 +185,7 @@
+ 		};
+ 	}
+ 	if (/^\.{1,2}(?:[\\/]|$)/.test(spec)) throw invalid(spec, "a local path must be absolute");
+-	if ((GIT_SHORTHAND.test(spec) || GIT_URL.test(spec) || HOSTED_REPOSITORY_URL.test(spec)) && !TARBALL_SPEC.test(spec)) return {
++	if ((GIT_SHORTHAND.test(spec) || GIT_URL.test(spec) || HOSTED_REPOSITORY_URL.test(spec) || GITHUB_RELEASE_PAGE.test(spec)) && !TARBALL_SPEC.test(spec)) return {
+ 		kind: "git",
+ 		spec,
+ 		host: gitHost(spec)
+@@ -716,6 +720,8 @@
  * The diagnostic file is closed on return or rejection, including preparation and spawn failures.
  */
  async function runProfilePnpm(context, args, options) {
@@ -19,7 +36,7 @@
  	requirePackageManager();
  	const env_1 = {
  		stack: [],
-@@ -1055,6 +1060,8 @@
+@@ -1056,6 +1062,8 @@
  * @returns The registry URL as pnpm printed it, or null when pnpm did not answer with one.
  */
  async function readProfileRegistry(dir, options) {
@@ -28,7 +45,7 @@
  	requirePackageManager();
  	const result = await execa(options.command ?? "pnpm", [
  		...options.args ?? [],
-@@ -1095,6 +1102,8 @@
+@@ -1096,6 +1104,8 @@
  * @returns pnpm's exit, output, and how the lookup ended.
  */
  async function viewProfilePackage(dir, spec, options) {
@@ -37,7 +54,15 @@
  	requirePackageManager();
  	const result = await execa(options.command ?? "pnpm", [
  		...options.args ?? [],
-@@ -2460,7 +2469,7 @@
+@@ -1440,6 +1450,7 @@
+ */
+ async function checkGithubConnection(spec, dir, options) {
+ 	if (spec.kind !== "git") return void 0;
++	if (process.platform === "openharmony" && ohosPluginPackages()?.accepts(spec.spec) === true) return void 0;
+ 	const host = spec.host.toLowerCase().replace(/:.*$/, "");
+ 	if (host !== "github.com" && !host.endsWith(".github.com")) return void 0;
+ 	const repository = spec.spec.replace(/#.*$/s, "").replace(/^github:/i, "https://github.com/").replace(/^gist:/i, "https://gist.github.com/").replace(/^git\+/i, "");
+@@ -2461,7 +2472,7 @@
  			return {
  				...this.configuredRegistries,
  				fallbackRegistries: [...this.configuredRegistries.fallbackRegistries],
@@ -46,7 +71,7 @@
  					...this.profile.packageManager ?? { command: this.pnpmCommand },
  					timeoutMs: this.inspectTimeoutMs
  				})
-@@ -2473,7 +2482,7 @@
+@@ -2474,7 +2485,7 @@
  		* @returns The package the spec names, or why it is refused.
  		*/
  		async inspect(spec, options, signal) {
@@ -55,15 +80,15 @@
  			let parsed;
  			try {
  				parsed = parseInstallSpec(spec);
-@@ -2482,6 +2491,7 @@
+@@ -2483,6 +2494,7 @@
  				if (!(error instanceof InvalidInstallSpecError)) throw error;
  				return refused("invalid-spec", error.reason);
  			}
-+			if (process.platform === "openharmony" && parsed.kind !== "registry") return refused("invalid-spec", "鸿蒙本机仅支持注册表中的纯 JS 插件；Git、本地路径和直接归档请交给已连接的电脑安装。");
++			if (process.platform === "openharmony" && parsed.kind !== "registry" && ohosPluginPackages()?.accepts(spec) !== true) return refused("invalid-spec", "鸿蒙本机仅支持注册表中的纯 JS 插件与 HTTPS 插件归档（.tgz 直链、GitHub 仓库或 release 链接）；本地路径和 Git 克隆请交给已连接的电脑安装。");
  			const manifest = readProfileManifest("dsh", this.profile.dir);
  			const installation = JSON.parse(readFileSync(this.profile.installAnchor, "utf8"));
  			const known = new Set([
-@@ -2713,14 +2723,15 @@
+@@ -2714,14 +2726,15 @@
  				target,
  				error: managementError(error)
  			}));
@@ -81,7 +106,7 @@
  				announce("installing");
  				return {
  					from,
-@@ -2783,7 +2794,7 @@
+@@ -2784,7 +2797,7 @@
  		* @returns The parsed answer and the registry that gave it, or the last refusal, with every registry asked.
  		*/
  		async askRegistries(spec, fields, plan, parsed, signal) {
@@ -90,7 +115,7 @@
  				status: "refused", problem: "unknown", reason: OHOS_PLUGIN_INSTALL_MESSAGE, attempts: []
  			};
  			const attempts = [];
-@@ -2899,10 +2910,11 @@
+@@ -2900,10 +2913,11 @@
  		*/
  		// expectedInstalled is an internal update precondition, not a Remote option.
  		installBundle(spec, options, expectedInstalled) {
@@ -100,11 +125,11 @@
  				stage: "install", target: spec, enabled: options?.enabled !== false,
  				changed: false, application: "failed",
 -				error: { code: "operation-error", diagnostic: OHOS_PLUGIN_INSTALL_MESSAGE }
-+				error: { code: "operation-error", diagnostic: backend === void 0 ? OHOS_PLUGIN_INSTALL_MESSAGE : "[OHOS_PLUGIN_UNSUPPORTED] 鸿蒙本机仅支持注册表纯 JS 包，不运行安装脚本；其他包请交给已连接的电脑安装。" }
++				error: { code: "operation-error", diagnostic: backend === void 0 ? OHOS_PLUGIN_INSTALL_MESSAGE : "[OHOS_PLUGIN_UNSUPPORTED] 鸿蒙本机仅支持注册表纯 JS 包与 HTTPS 插件归档，不运行安装脚本；其他包请交给已连接的电脑安装。" }
  			});
  			const requestId = options?.requestId;
  			const control = {
-@@ -2928,7 +2940,7 @@
+@@ -2930,7 +2944,7 @@
  					throw new Error(`Bundle ${expectedInstalled.name} changed while checking the update from ${expectedInstalled.version}. Check its current version before updating again.`);
  				}
  				const known = specPackageName(spec, before, this.profile.dir);
@@ -113,7 +138,7 @@
  				if (options?.approvedBuilds !== void 0) {
  					await approveBuilds(this.profile.dir, options.approvedBuilds);
  					result.approvedBuilds = options.approvedBuilds;
-@@ -3070,6 +3082,10 @@
+@@ -3075,6 +3089,10 @@
  						? bundleSelection(readProfileManifest("dsh", this.profile.dir)).includes(name)
  						: options?.enabled !== false;
  					if (activate) await this.selectBundle(name, true);
@@ -124,7 +149,7 @@
  					if (Object.hasOwn(before, name) && this.ownerContext.get("hmr") === void 0) return;
  					const selected = bundleSelection(readProfileManifest("dsh", this.profile.dir)).includes(name);
  					Object.assign(result, await this.publishAndReload(selected ? this.bundleRows(name).map((row) => row.id) : []));
-@@ -3119,7 +3135,7 @@
+@@ -3125,7 +3143,7 @@
  		*/
  		// selection is owned by this update only; capture it before HMR deselects.
  		removeBundle(name, selection) {
@@ -133,7 +158,7 @@
  				stage: "remove", target: name, changed: false, application: "failed",
  				error: { code: "operation-error", diagnostic: OHOS_PLUGIN_INSTALL_MESSAGE }
  			});
-@@ -3269,6 +3285,7 @@
+@@ -3275,6 +3293,7 @@
  		}
  		/** Put the profile files back; pnpm has exited by the time this runs. */
  		async restoreFiles(files) {
@@ -141,7 +166,7 @@
  			for (const [path, content] of files) if (content === void 0) await rm(path, { force: true });
  			else await writeFileAtomic(path, content, { mode: 384 });
  		}
-@@ -3387,7 +3404,9 @@
+@@ -3393,7 +3412,9 @@
  			try {
  				settled = await withFileLock(join(this.profile.dir, "package.json"), async () => {
  					this.abort.signal.throwIfAborted();
@@ -151,7 +176,7 @@
  					const result = {
  						...request,
  						changed: false,
-@@ -3403,12 +3422,23 @@
+@@ -3409,6 +3430,7 @@
  						if (isCancelled?.()) throw new InstallCancelledError();
  						this.abort.signal.throwIfAborted();
  						if (active !== void 0) throw new Error(active);
@@ -159,12 +184,10 @@
  						const outcome = await operation(result);
  						if (outcome !== void 0) result.application = outcome;
  						else if (result.application === "applied" && result.restartReason !== void 0) result.application = "restart-required";
- 					} catch (error) {
- 						if (error instanceof InstallCancelledError) result.application = "cancelled";
- 						else {
-+							result.application = "failed";
-+							result.error = managementError(error);
-+						}
+@@ -3418,6 +3440,16 @@
+ 							result.application = "failed";
+ 							result.error = managementError(error);
+ 						}
 +					}
 +					if (packageTransaction !== void 0) {
 +						try {
@@ -172,9 +195,12 @@
 +							packageTransaction.finish(committed);
 +							if (!committed && reason === "remove" && this.ownerContext.get("hmr") !== void 0) await this.configure(() => this.reload());
 +						} catch (error) {
- 							result.application = "failed";
- 							result.error = managementError(error);
- 						}
++							result.application = "failed";
++							result.error = managementError(error);
++						}
+ 					}
+ 					if (result.application !== "restart-required") delete result.restartReason;
+ 					result.changed = before !== this.diskState();
 --- a/node_modules/@deepseek-ai/dsh-app-boot/lib/index.js
 +++ b/node_modules/@deepseek-ai/dsh-app-boot/lib/index.js
 @@ -1793,6 +1793,7 @@
