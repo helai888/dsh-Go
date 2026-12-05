@@ -67,6 +67,7 @@ void main() {
           readListIdentityProvider.overrideWithValue(null),
           localSafeModeProvider.overrideWithValue(false),
           marketIndexFetcherProvider.overrideWithValue((url) async => parseMarketIndex(sampleIndex, url)),
+          dshfindMarketFetcherProvider.overrideWithValue(() async => MarketCatalog(parseMarketIndex(sampleIndex, Uri.parse(dshfindIndexUrl)))),
           officialMarketFetcherProvider.overrideWithValue(() async => officialFixtureMarket()),
           npmIntegrityProvider.overrideWithValue((name, _) async => officialFixtureMarket().byName[name]?.listing?.integrity),
           appVersionProvider.overrideWithValue(AppVersion.tryParse('1.0.11')!),
