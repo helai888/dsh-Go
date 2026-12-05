@@ -533,11 +533,11 @@ void main() {
             marketDisclaimerProvider.overrideWithBuild((ref, notifier) => true),
             activeConnectionProvider.overrideWithValue(AsyncData(fakeHost(client))),
             localSafeModeProvider.overrideWithValue(false),
-            marketIndexFetcherProvider.overrideWithValue((url) async {
+            dshfindMarketFetcherProvider.overrideWithValue(() async {
               if (attempts++ == 0) {
                 throw const MarketFetchException('网络连不上插件目录，请检查网络');
               }
-              return parseMarketIndex(sampleIndex, url);
+              return MarketCatalog(parseMarketIndex(sampleIndex, Uri.parse(dshfindIndexUrl)));
             }),
           ],
         ),
