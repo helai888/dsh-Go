@@ -79,7 +79,7 @@ class _WorkspaceUploadRowState extends ConsumerState<WorkspaceUploadRow> {
       if (!stillHere()) break;
       setState(() => _current = file.name);
       try {
-        final result = await client.uploadWorkspaceFile(widget.sessionId, file.bytes, name: file.name);
+        final result = await client.uploadWorkspaceFile(widget.sessionId, await file.readBytes(), name: file.name);
         sent.add(result.name);
       } on Object catch (e) {
         failure = chatErrorText(e, action: l10n.fileUploadFailed);
