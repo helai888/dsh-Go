@@ -52,10 +52,12 @@ void main() {
 
     test('empty and oversized attachments are refused with a reason', () {
       expect(attachmentProblem(textFile('a.txt', '')), contains('空文件'));
-      expect(
-        attachmentProblem(DraftAttachment(name: 'big.zip', bytes: Uint8List(maxFileBytes + 1))),
-        contains('200 MB'),
-      );
+      // Files have no byte limit anymore (they are staged and streamed);
+      // images keep DSH's 20 MB inline limit.
+      expect(attachmentProblem(DraftAttachment(name: 'big.zip', bytes: Uint8List(maxFileBytes + 1))), isNull);
+      final bigPng = Uint8List(maxImageBytes + 8)
+        ..setRange(0, 8, const [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+      expect(attachmentProblem(DraftAttachment.sniff('big.png', bigPng)), contains('20 MB'));
       expect(attachmentProblem(textFile('ok.txt')), isNull);
     });
   });
@@ -128,13 +130,15 @@ void main() {
     });
 
     testWidgets('oversized picks are refused with a note, the rest kept', (tester) async {
+      final bigPng = Uint8List(maxImageBytes + 8)
+        ..setRange(0, 8, const [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
       final harness = ChatHarness(session: 's1')
-        ..picker.files = [DraftAttachment(name: 'huge.bin', bytes: Uint8List(maxFileBytes + 1)), textFile('small.txt')];
+        ..picker.files = [DraftAttachment.sniff('huge.png', bigPng), textFile('small.txt')];
       await pumpScreen(tester, harness);
       await attachFrom(tester, '文件');
       expect(find.text('small.txt'), findsOneWidget);
-      expect(find.text('huge.bin'), findsNothing);
-      expect(find.textContaining('超过 200 MB'), findsOneWidget);
+      expect(find.text('huge.png'), findsNothing);
+      expect(find.textContaining('超过 20 MB'), findsOneWidget);
     });
 
     testWidgets('a cancelled camera adds nothing', (tester) async {
