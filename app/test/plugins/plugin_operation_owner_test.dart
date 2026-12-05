@@ -56,6 +56,7 @@ void main() {
             readListIdentityProvider.overrideWithValue(null),
             localSafeModeProvider.overrideWithValue(false),
             marketIndexFetcherProvider.overrideWithValue((url) async => parseMarketIndex(sampleIndex, url)),
+            dshfindMarketFetcherProvider.overrideWithValue(() async => MarketCatalog(parseMarketIndex(sampleIndex, Uri.parse(dshfindIndexUrl)))),
           ],
         ),
       );
