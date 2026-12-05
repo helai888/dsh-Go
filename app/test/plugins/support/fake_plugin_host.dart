@@ -153,6 +153,7 @@ List<Override> pluginOverrides(
   localSafeModeProvider.overrideWithValue(safeMode),
   if (bypassMarketDisclaimer) marketDisclaimerProvider.overrideWithBuild((ref, notifier) => true),
   marketIndexFetcherProvider.overrideWithValue((url) async => parseMarketIndex(index ?? sampleIndex, url)),
+  dshfindMarketFetcherProvider.overrideWithValue(() async => MarketCatalog(parseMarketIndex(index ?? sampleIndex, Uri.parse(dshfindIndexUrl)))),
   officialMarketFetcherProvider.overrideWithValue(official ?? () async => emptyOfficialMarket),
   npmIntegrityProvider.overrideWithValue(npmIntegrity ?? (_, _) async => null),
 ];
