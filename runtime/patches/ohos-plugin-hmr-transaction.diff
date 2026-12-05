@@ -21,7 +21,7 @@
  import { pluginEntryId, readPluginInventory } from "@deepseek-ai/dsh-host-plugin-inventory";
  import { OFFICIAL_ON_DEMAND_CATALOG, OPTIONAL_BUNDLES, PROTECTED_PLUGINS } from "@deepseek-ai/dsh-official-bundles";
  import { once } from "node:events";
-@@ -3407,6 +3407,7 @@
+@@ -3415,6 +3415,7 @@
  					ohosPluginPackages()?.recoverProfile(this.profile.dir);
  					const before = this.diskState();
  					let packageTransaction;
@@ -29,7 +29,7 @@
  					const result = {
  						...request,
  						changed: false,
-@@ -3423,6 +3424,10 @@
+@@ -3431,6 +3432,10 @@
  						this.abort.signal.throwIfAborted();
  						if (active !== void 0) throw new Error(active);
  						if (reason === "install" || reason === "remove") packageTransaction = ohosPluginPackages()?.begin(this.profile);
@@ -40,7 +40,7 @@
  						const outcome = await operation(result);
  						if (outcome !== void 0) result.application = outcome;
  						else if (result.application === "applied" && result.restartReason !== void 0) result.application = "restart-required";
-@@ -3441,6 +3446,13 @@
+@@ -3449,6 +3454,13 @@
  						} catch (error) {
  							result.application = "failed";
  							result.error = managementError(error);
