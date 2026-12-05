@@ -143,6 +143,72 @@ test('host peer imports the same singleton while a normal host-named dependency 
   tx.finish(true);
 });
 
+function archiveFetch(definition, { redirect = false } = {}) {
+  const manifest = { name: definition.name, version: definition.version, ...definition.manifest };
+  const bytes = tar({ 'package.json': JSON.stringify(manifest), ...definition.files });
+  const asset = `https://github.com/o/${definition.name}/releases/download/v${definition.version}/${definition.name}.tgz`;
+  const release = { assets: [
+    { name: `other-${definition.version}.tgz`, browser_download_url: 'https://github.com/o/x/releases/download/v1/other.tgz' },
+    { name: `${definition.name}.tgz`, browser_download_url: asset }] };
+  return async url => {
+    if (url.startsWith('https://api.github.com/')) return new Response(JSON.stringify(release));
+    if (url === asset) {
+      if (redirect) return new Response(null, { status: 302, headers: { location: 'https://objects.example/pkg.tgz?sig=1' } });
+      return new Response(bytes);
+    }
+    if (url.startsWith('https://objects.example/')) return new Response(bytes);
+    return new Response('', { status: 404 });
+  };
+}
+
+test('installs a self-contained archive from a direct tarball URL and resolves its host peer', async t => {
+  const dir = await fixture(t), host = join(dir, 'host-core/node_modules/core');
+  await mkdir(host, { recursive: true }); await writeFile(join(host, 'package.json'), JSON.stringify({ name: 'core', version: '1.0.0' }));
+  await writeFile(join(host, 'index.js'), 'module.exports = { singleton: true };');
+  const fetchImpl = archiveFetch({ name: 'root', version: '1.0.0',
+    manifest: { peerDependencies: { core: '^1' } },
+    files: { 'index.js': "module.exports = require('core');" } }, { redirect: true });
+  const hostPackages = new Map([['core', { version: '1.0.0', packageDir: host }]]);
+  const tx = beginTransaction(dir);
+  const result = await runProfileOperation({ dir },
+    ['add', 'https://github.com/o/root/releases/download/v1.0.0/root.tgz'], { ...opts(fetchImpl), hostPackages });
+  assert.equal(result.exitCode, 0, result.output);
+  assert.equal(JSON.parse(await readFile(join(dir, 'package.json'))).dependencies.root, '1.0.0');
+  tx.finish(true);
+  const target = await selected(dir);
+  const lock = JSON.parse(await readFile(join(target, '../../..', 'lock.json')));
+  assert.equal(lock.nodes.length, 1);
+  assert.equal(lock.nodes[0].resolved, 'https://github.com/o/root/releases/download/v1.0.0/root.tgz');
+  assert.equal(lock.nodes[0].peers.core.type, 'host');
+  assert.equal(lock.nodes[0].peers.core.version, '1.0.0');
+  assert.match(await readFile(join(target, 'index.js'), 'utf8'), /require\('core'\)/);
+});
+
+test('installs an archive through a GitHub release page link', async t => {
+  const dir = await fixture(t);
+  const fetchImpl = archiveFetch({ name: 'root', version: '2.0.0',
+    files: { 'index.js': 'module.exports = 2;' } });
+  const tx = beginTransaction(dir);
+  const result = await runProfileOperation({ dir },
+    ['add', 'https://github.com/o/root/releases/tag/v2.0.0', '--save-exact'], opts(fetchImpl));
+  assert.equal(result.exitCode, 0, result.output);
+  assert.equal(JSON.parse(await readFile(join(dir, 'package.json'))).dependencies.root, '2.0.0');
+  tx.finish(true);
+});
+
+test('archive with an unbundled dependency is refused without publishing', async t => {
+  const dir = await fixture(t);
+  const fetchImpl = archiveFetch({ name: 'root', version: '1.0.0',
+    manifest: { dependencies: { leftpad: '1.0.0' } }, files: { 'index.js': 'module.exports = 1;' } });
+  const tx = beginTransaction(dir);
+  const result = await runProfileOperation({ dir },
+    ['add', 'https://github.com/o/root/releases/download/v1.0.0/root.tgz'], opts(fetchImpl));
+  assert.equal(result.exitCode, 1); assert.match(result.output, /not bundled/);
+  assert.deepEqual(JSON.parse(await readFile(join(dir, 'package.json'))).dependencies, {});
+  assert.deepEqual(await readdir(join(dir, '.plugin-manager/ohos/generations')), []);
+  tx.finish(false);
+});
+
 test('tampered download and cancellation mid-download restore the entire attempt', async t => {
   const dir = await fixture(t);
   const original = packages({ root: { '1.0.0': { files: { 'index.js': 'module.exports = 1;' } } } });
