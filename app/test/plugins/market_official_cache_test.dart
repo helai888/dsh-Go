@@ -1,5 +1,6 @@
 // The official market's copy on the phone (docs/design/plugin-market.md §6):
-// read from the public bucket first, then the Worker; kept six hours without
+// the public bucket and the Worker are raced (in production they are the
+// same publication: the Worker 302s to the bucket); kept six hours without
 // asking, then revalidated with its ETags (304); a pull or 重试 always asks;
 // offline uses the copy. And over real HTTP: a 304, and the 302 that sends
 // released apps from go.chimneys.ai to the bucket.
@@ -65,7 +66,7 @@ void main() {
     test('comes from the public bucket and answers for six hours without a request', () async {
       final server = _Server();
       final first = await fetchOfficialMarket(get: server.get);
-      expect(server.requests, ['${_dl}dsh-go.json', '${_dl}index.json']);
+      expect(server.requests, ['${_dl}dsh-go.json', '${_dl}index.json', '${_go}dsh-go.json', '${_go}index.json']);
       expect(first.byName['@dsh-go/media']!.section, MarketSection.official);
 
       server.requests.clear();
@@ -84,7 +85,12 @@ void main() {
       await _age(const Duration(hours: 6));
       server.requests.clear();
       final unchanged = await fetchOfficialMarket(get: server.get);
-      expect(server.requests, ['${_dl}dsh-go.json ${tags['dsh-go.json']}', '${_dl}index.json ${tags['index.json']}']);
+      expect(server.requests, [
+        '${_dl}dsh-go.json ${tags['dsh-go.json']}',
+        '${_dl}index.json ${tags['index.json']}',
+        '${_go}dsh-go.json ${tags['dsh-go.json']}',
+        '${_go}index.json ${tags['index.json']}',
+      ]);
       expect(unchanged.byName['@dsh-go/media']!.section, MarketSection.official);
       // The 304s renewed it.
       server.requests.clear();
@@ -95,6 +101,7 @@ void main() {
       final index = officialIndexJson();
       (index['plugins']! as List).removeLast();
       server.files['${_dl}index.json'] = jsonEncode(index);
+      server.files['${_go}index.json'] = jsonEncode(index);
       final changed = await fetchOfficialMarket(get: server.get);
       expect(changed.entries, hasLength(4));
       server.requests.clear();
@@ -107,8 +114,9 @@ void main() {
       await fetchOfficialMarket(get: server.get);
       server.requests.clear();
       await fetchOfficialMarket(get: server.get, refresh: true);
-      expect(server.requests, hasLength(2));
-      expect(server.requests.every((r) => r.startsWith(_dl) && r.contains(' "')), isTrue);
+      expect(server.requests, hasLength(4));
+      expect(server.requests.every((r) => r.contains(' "')), isTrue);
+      expect(server.requests.where((r) => r.startsWith(_dl)), hasLength(2));
     });
 
     test('the Worker when the bucket fails; offline, the copy at any age', () async {
@@ -128,15 +136,18 @@ void main() {
 
     test('keeps only a pair that agrees on every pinned version', () async {
       // The edge can serve a new index.json beside an old dsh-go.json for a few minutes.
-      final server = _Server()..bump('${_dl}dsh-go.json', '@dsh-go/media');
+      final server = _Server()
+        ..bump('${_dl}dsh-go.json', '@dsh-go/media')
+        ..bump('${_go}dsh-go.json', '@dsh-go/media');
       final mixed = await fetchOfficialMarket(get: server.get);
       expect(mixed.byName['@dsh-go/media']!.listing, isNull);
       expect((await SharedPreferences.getInstance()).getString('market.official'), isNull);
       server
         ..files['${_dl}dsh-go.json'] = jsonEncode(officialSidecarJson())
+        ..files['${_go}dsh-go.json'] = jsonEncode(officialSidecarJson())
         ..requests.clear();
       expect((await fetchOfficialMarket(get: server.get)).byName['@dsh-go/media']!.listing, isNotNull);
-      expect(server.requests, hasLength(2));
+      expect(server.requests, hasLength(4));
     });
 
     test('the provider: the first read may use the copy, a re-read (pull, 重试) asks', () async {
@@ -149,7 +160,7 @@ void main() {
       expect(server.requests, isEmpty);
       container.invalidate(officialMarketProvider);
       await container.read(officialMarketProvider.future);
-      expect(server.requests, hasLength(2));
+      expect(server.requests, hasLength(4));
     });
   });
 
