@@ -419,6 +419,108 @@ class DshConnection {
     );
   }
 
+  /// POSTs a streamed body of known [length] (used for large
+  /// `session/uploadFileBinary` uploads staged on disk): chunks are pulled
+  /// from [body] as the socket drains them, so the whole body is never held
+  /// in memory. [onProgress] reports the bytes handed to the socket so far.
+  /// Same cookie, Host and abort policy as [postBytes]; redirects are the
+  /// caller's choice, the response body is bounded by [maxResponseBytes].
+  Future<DshHttpResponse> postStream(
+    String path,
+    Stream<List<int>> body, {
+    required int length,
+    Map<String, String>? query,
+    String contentType = 'application/octet-stream',
+    Duration? timeout,
+    bool followRedirects = false,
+    int? maxResponseBytes,
+    DshHttpAbort? abort,
+    void Function(int sent)? onProgress,
+  }) async {
+    final uri = resolve(path, query);
+    if (abort?.isAborted == true) throw const DshClosedException('HTTP request cancelled');
+    HttpClientRequest? request;
+    var settled = false;
+    final cancelled = Completer<DshHttpResponse>();
+    final unsubscribe = abort?._listen(() {
+      if (settled) return;
+      try {
+        request?.abort(const DshClosedException('HTTP request cancelled'));
+      } catch (_) {
+        /* Already closed. */
+      }
+      if (!cancelled.isCompleted) {
+        cancelled.completeError(const DshClosedException('HTTP request cancelled'));
+      }
+    });
+    Future<DshHttpResponse> run() async {
+      request = await _http.openUrl('POST', uri);
+      final req = request!;
+      if (abort != null && (abort.isAborted || settled)) {
+        unawaited(req.done.then<void>((_) {}, onError: (Object _, StackTrace _) {}));
+        req.abort(const DshClosedException('HTTP request cancelled'));
+        throw const DshClosedException('HTTP request cancelled');
+      }
+      req.followRedirects = followRedirects;
+      _applyHost(req.headers);
+      if (cookie != null) req.headers.set(HttpHeaders.cookieHeader, cookie!.header);
+      req.headers.set(HttpHeaders.contentTypeHeader, contentType);
+      req.contentLength = length;
+      var sent = 0;
+      await req.addStream(
+        body.map((chunk) {
+          sent += chunk.length;
+          onProgress?.call(sent);
+          return chunk;
+        }),
+      );
+      final response = await req.close();
+      final setCookies = response.headers[HttpHeaders.setCookieHeader] ?? const <String>[];
+      final builder = BytesBuilder(copy: false);
+      await for (final chunk in response) {
+        if (maxResponseBytes != null && builder.length + chunk.length > maxResponseBytes) {
+          request?.abort();
+          throw DshProtocolException('POST ${uri.path}: response exceeds $maxResponseBytes bytes');
+        }
+        builder.add(chunk);
+      }
+      final type = response.headers.contentType;
+      return DshHttpResponse(
+        response.statusCode,
+        type == null ? '' : '${type.primaryType}/${type.subType}'.toLowerCase(),
+        builder.takeBytes(),
+        setCookies: setCookies,
+        contentTypeParameters: type?.parameters ?? const {},
+      );
+    }
+
+    try {
+      final exchange = run();
+      // A timeout or abort settles the caller first; the exchange's own late
+      // error (its request was aborted above) must not surface unhandled.
+      unawaited(exchange.then<void>((_) {}, onError: (Object _, StackTrace _) {}));
+      return await (abort == null ? exchange : Future.any([exchange, cancelled.future])).timeout(
+        timeout ?? requestTimeout,
+      );
+    } on TimeoutException catch (error) {
+      try {
+        request?.abort(error);
+      } catch (_) {
+        /* Already closed. */
+      }
+      throw DshTransportException('POST ${uri.path} timed out', error);
+    } on SocketException catch (error) {
+      throw DshTransportException('POST ${uri.path} failed: ${error.message}', error);
+    } on HttpException catch (error) {
+      throw DshTransportException('POST ${uri.path} failed: ${error.message}', error);
+    } on HandshakeException catch (error) {
+      throw DshTransportException('TLS handshake failed: ${error.message}', error);
+    } finally {
+      settled = true;
+      unsubscribe?.call();
+    }
+  }
+
   /// Authenticated GET returning the raw response (any status), e.g. the
   /// Host's `/api/file?path=…` file route. [headers] adds request headers
   /// (`if-none-match`). Optional limits keep this connection's custom client
