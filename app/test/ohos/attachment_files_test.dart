@@ -31,6 +31,12 @@ void main() {
     return value;
   }
 
+  setUpAll(() async {
+    // Picks are staged on disk now; keep the staging area in a temp dir.
+    final staging = await Directory.systemTemp.createTemp('dsh-ohos-staging');
+    attachmentStagingRoot = () async => staging;
+  });
+
   setUp(() async {
     root = await Directory.systemTemp.createTemp('dsh-ohos-attachment-consumer-');
     selected = [];
@@ -83,11 +89,11 @@ void main() {
     final result = await picker.pickFiles();
     expect(result.problem, isNull);
     expect(result.attachments.map((value) => value.name), ['中文.txt', '中文.txt']);
-    expect(utf8.decode(result.attachments.first.bytes), '第一份');
-    expect(utf8.decode(result.attachments.last.bytes), 'second');
+    expect(utf8.decode(await result.attachments.first.readBytes()), '第一份');
+    expect(utf8.decode(await result.attachments.last.readBytes()), 'second');
     final args = calls.first.arguments as Map;
-    expect(args['maxFileBytes'], 200 * 1024 * 1024);
-    expect(args['maxTotalBytes'], 400 * 1024 * 1024);
+    expect(args['maxFileBytes'], unboundedAttachmentBytes);
+    expect(args['maxTotalBytes'], unboundedAttachmentBytes);
     expect(args['maxImageBytes'], 20 * 1024 * 1024);
     expect(args['limit'], 9);
     await released();
@@ -99,27 +105,27 @@ void main() {
     selected.add({'name': 'unreadable', 'path': null, 'size': 0, 'problem': 'unreadable'});
     final result = await picker.pickFiles();
     expect(result.problem, appL10n.stateAttachmentFileLimit('too-large'));
-    expect(result.attachments.single.bytes, [1, 2, 3]);
+    expect(await result.attachments.single.readBytes(), [1, 2, 3]);
     await released();
   });
 
-  test('held tray bytes and smaller attachment room are forwarded and enforced again on the stream', () async {
+  test('held tray bytes are no longer forwarded as a byte budget', () async {
     await file('over-total', [1, 2, 3, 4], reportedSize: 0);
     await file('fits', [1, 2, 3]);
     final result = await picker.pickFiles(limit: 2, heldBytes: maxMessageBytes - 3);
-    expect((calls.first.arguments as Map)['maxTotalBytes'], 3);
+    expect((calls.first.arguments as Map)['maxTotalBytes'], unboundedAttachmentBytes);
     expect((calls.first.arguments as Map)['limit'], 2);
-    expect(result.problem, appL10n.stateAttachmentTotalLimit);
-    expect(result.attachments.single.name, 'fits');
+    expect(result.problem, isNull);
+    expect(result.attachments.map((a) => a.name), ['over-total', 'fits']);
     await released();
   });
 
-  test('metadata rejects oversized file, real image prefix wins over suffix, later ordinary file remains', () async {
+  test('an empty file keeps the first problem, real image prefix wins over suffix, later ordinary file remains', () async {
     await file('huge', [], reportedSize: maxFileBytes + 1);
     await file('image.txt', [137, 80, 78, 71, 13, 10, 26, 10], reportedSize: maxImageBytes + 1);
     await file('ordinary.png', [65, 66, 67]);
     final result = await picker.pickFiles();
-    expect(result.problem, appL10n.stateAttachmentFileLimit('huge'));
+    expect(result.problem, appL10n.stateAttachmentEmpty('huge'));
     expect(result.attachments.single.name, 'ordinary.png');
     expect(result.attachments.single.isImage, isFalse);
     await released();
@@ -198,7 +204,7 @@ void main() {
     releaseError = PlatformException(code: 'ohos_attachment_cleanup');
     await file('good.txt', utf8.encode('中文'));
     final files = await picker.pickFiles();
-    expect(utf8.decode(files.attachments.single.bytes), '中文');
+    expect(utf8.decode(await files.attachments.single.readBytes()), '中文');
     expect(files.problem, isNull);
     expect(await picker.pickTextFile(), '中文');
     expect(await root.list().toList(), isNotEmpty);
