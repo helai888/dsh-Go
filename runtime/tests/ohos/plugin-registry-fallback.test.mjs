@@ -9,25 +9,21 @@ const dispatcherModule = process.env.DSH_PLUGIN_DISPATCHER_MODULE
   : new URL('../../ohos/net/dispatcher.mjs', import.meta.url);
 const { createHttpDispatcher } = await import(dispatcherModule);
 const primary = 'https://registry.ohos-fixture.test', fallback = 'https://fallback.ohos-fixture.test';
+// Inspection is a local verdict on this host: even with a primary registry
+// that hangs, disconnects or answers garbage — and a fallback configured —
+// inspect() must answer from the spec alone and touch no network. Registry
+// resolution (with its fallback classification) happens only inside the
+// install/update operations the user explicitly starts.
 for (const mode of ['disconnect', 'body-timeout', 'cancel', 'invalid-json']) {
-  test(`actual manager registry ${mode} preserves fallback classification`, { timeout: 15000 }, async t => {
-    const dispatcher = createHttpDispatcher({ proxyEnv: {}, bodyTimeout: mode === 'cancel' ? 3000 : 80, headersTimeout: 1000 });
+  test(`actual manager registry ${mode} stays local during inspection`, { timeout: 15000 }, async t => {
+    const dispatcher = createHttpDispatcher({ proxyEnv: {}, bodyTimeout: 80, headersTimeout: 1000 });
     t.after(() => dispatcher.destroy());
-    const bodyStarted = Promise.withResolvers(), requestedUrls = [];
+    const requestedUrls = [];
     const f = await fixture(t, {}, { network: {
       fallbackRegistries: [fallback],
       onRequest(req, res) {
-        if (req.url.startsWith('/primary/')) {
-          res.writeHead(200, { 'content-type': 'application/json' });
-          if (mode === 'invalid-json') res.end('{"versions":');
-          else {
-            res.write('{"versions":');
-            if (mode === 'disconnect') setTimeout(() => res.destroy(), 20);
-          }
-          bodyStarted.resolve(); return true;
-        }
-        req.url = req.url.replace(/^\/fallback/, '');
-        return false;
+        res.writeHead(500).end();
+        return true;
       },
       createFetch(localOrigin) {
         return (input, init) => {
@@ -40,22 +36,17 @@ for (const mode of ['disconnect', 'body-timeout', 'cancel', 'invalid-json']) {
     } });
     f.facts.transport = 'real global fetch with explicit OH createHttpDispatcher; fixed HTTPS fixture URLs mapped to own loopback HTTP transport';
     f.facts.registrySha256 = hash(await readFile(new URL('./registry.mjs', pathToFileURL(resolve(process.env.DSH_PLUGIN_BACKEND_MODULE)))));
-    const before = await f.snapshot(true), controller = new AbortController();
-    const pending = f.invoke('inspect', name + '@1.0.0', { registry: primary }, controller.signal);
-    if (mode === 'cancel') {
-      await Promise.race([bodyStarted.promise, pending.then(result => { throw Error('inspection ended before held body: ' + JSON.stringify(result)); })]);
-      controller.abort(new Error('fixture user cancelled registry inspection'));
-    }
-    const result = await pending;
+    const before = await f.snapshot(true);
+    const result = await f.invoke('inspect', name + '@1.0.0', { registry: primary }, new AbortController().signal);
     f.facts.requestedHttpsUrls = requestedUrls;
+    assert.equal(result.status, 'accepted', JSON.stringify(result));
+    assert.equal(result.kind, 'registry');
+    assert.equal(result.bundle, null);
+    assert.equal(result.registry, primary + '/');
+    assert.equal(result.name, name);
+    assert.equal(result.version, '1.0.0');
+    assert.deepEqual(requestedUrls, [], 'inspection must not contact any registry');
+    assert.deepEqual(f.facts.requests, []);
     assert.deepEqual(await f.snapshot(true), before, 'inspection changes no profile file');
-    const expected = mode === 'disconnect' || mode === 'body-timeout';
-    if (expected) { assert.equal(result.status, 'accepted', JSON.stringify(result)); assert.equal(result.registry, fallback + '/'); }
-    else {
-      assert.equal(result.status, 'refused', JSON.stringify(result));
-      assert.match(result.reason, mode === 'cancel' ? /fixture user cancelled/ : /invalid JSON metadata/);
-    }
-    assert.deepEqual(f.facts.requests, [`/primary/${name}`, ...(expected ? [`/fallback/${name}`] : [])]);
-    assert.deepEqual(requestedUrls, [primary + '/' + name, ...(expected ? [fallback + '/' + name] : [])]);
   });
 }
