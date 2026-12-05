@@ -759,8 +759,8 @@
           "before": "9ce2aa14e1ac49d11d85de9f2a35498962c369c144f43e24d1dbf112db7d7280"
         },
         "node_modules/@deepseek-ai/dsh-plugin-manager/lib/index.js": {
-          "after": "3ee700fc06ab7f0a357231337f7f33bed885290f26fe7226945a42d189680020",
-          "before": "b3de75959b7c463dc952f00c02a9a08a42ff9417a3439cb99767cb6af653756a"
+          "after": "9cf4ce24f438cbecf7b5142c97ddede922d3ead6b60668d3a70190bc5bd376f0",
+          "before": "e2e59dad7bc180a69a15beb67c7c55fe028ea02c2f30f1906d5e6029ef1e097d"
         }
       }
     },
@@ -795,8 +795,8 @@
     "ohos-plugin-remove-rollback.diff": {
       "0.2.2-rc.1": {
         "node_modules/@deepseek-ai/dsh-plugin-manager/lib/index.js": {
-          "after": "23ee2e3cd534ef2ed45972cf11d1618874be8b23d4959f0bdc1b4bc41159d4d3",
-          "before": "3ee700fc06ab7f0a357231337f7f33bed885290f26fe7226945a42d189680020"
+          "after": "8c88c28aa59c6a11bfa3ef1e6e118f7e10e67bce093837551d235603a1f19d5b",
+          "before": "9cf4ce24f438cbecf7b5142c97ddede922d3ead6b60668d3a70190bc5bd376f0"
         }
       }
     },
@@ -2689,7 +2689,7 @@
           "before": "81087145219fd2e9a735285d3f81fb30a762db7b7071ed0de387a9b7595b39dc"
         },
         "node_modules/@deepseek-ai/dsh-plugin-manager/lib/index.js": {
-          "after": "b3de75959b7c463dc952f00c02a9a08a42ff9417a3439cb99767cb6af653756a",
+          "after": "e2e59dad7bc180a69a15beb67c7c55fe028ea02c2f30f1906d5e6029ef1e097d",
           "before": "804c987ee8dda20a8d3fe86525bb88429be69fa6c3034400669c3a9fbca23ae6"
         },
         "node_modules/@deepseek-ai/dsh/lib/profile-boot-e2mS45fC.js": {
