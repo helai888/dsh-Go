@@ -3,12 +3,19 @@
 import 'dart:io';
 
 import 'package:dsh_app/links/share_intake.dart';
+import 'package:dsh_app/state/attachments.dart';
 import 'package:dsh_app/state/compose_inbox.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  setUpAll(() async {
+    // Shared files are staged on disk now; keep the staging area in a temp dir.
+    final staging = await Directory.systemTemp.createTemp('share-ack-loss-staging');
+    attachmentStagingRoot = () async => staging;
+  });
 
   test('native consumption followed by eight lost ACK replies does not reject the next valid share', () async {
     const channel = MethodChannel('test/share-ack-loss');
