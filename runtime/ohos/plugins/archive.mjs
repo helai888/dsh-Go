@@ -40,10 +40,11 @@ function expectedDigests(integrity) {
   throw failure('INTEGRITY', '插件归档缺少受支持的 SHA-256/384/512 integrity。');
 }
 
-function entryPath(header) {
+function entryPath(header, rootPrefix = 'package') {
   const name = header.name;
-  if (name.includes('\0') || name.includes('\\') || !name.startsWith('package/')) throw invalid('插件归档路径越界。');
-  const relative = name.slice(8).replace(/\/$/, '');
+  const prefix = `${rootPrefix}/`;
+  if (name.includes('\0') || name.includes('\\') || !name.startsWith(prefix)) throw invalid('插件归档路径越界。');
+  const relative = name.slice(prefix.length).replace(/\/$/, '');
   if (relative === '' && header.type === 'directory') return '';
   const parts = relative.split('/');
   if (parts.some(part => part === '' || part === '.' || part === '..')) throw invalid('插件归档路径无效。');
@@ -80,7 +81,7 @@ async function rejectBinary(file, size) {
 }
 
 /** Extract one locked package into a newly owned directory; never publish or execute it. */
-export async function extractPackage({ archivePath, integrity, stagingRoot, name, version, signal }) {
+export async function extractPackage({ archivePath, integrity, stagingRoot, name, version, signal, rootPrefix }) {
   signal?.throwIfAborted();
   const { algorithm, digests } = expectedDigests(integrity);
   const file = await open(archivePath, constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -126,7 +127,7 @@ export async function extractPackage({ archivePath, integrity, stagingRoot, name
       if (++count > ARCHIVE_LIMITS.entries) throw limit();
       if (!['file', 'directory'].includes(header.type)) throw unsupported('插件归档不支持链接、设备或管道条目。');
       if (Object.keys(header.pax ?? {}).some(key => key.startsWith('GNU.sparse.'))) throw unsupported('插件归档不支持 GNU sparse 文件。');
-      const relative = entryPath(header);
+      const relative = entryPath(header, rootPrefix);
       if (relative === '') continue;
       if (!Number.isSafeInteger(header.size) || header.size < 0) throw invalid('插件文件长度无效。');
       if (header.size > ARCHIVE_LIMITS.fileBytes || (relative === 'package.json' && header.size > ARCHIVE_LIMITS.manifestBytes)) throw limit();
