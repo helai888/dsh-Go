@@ -4,7 +4,8 @@ import { lstat, mkdir, mkdtemp, open, readFile, readdir, rename, rm, writeFile }
 import { dirname, join, relative } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { createRegistry, parseRegistrySpec, registryError, secureUrl } from './registry.mjs';
-import { checkArchiveManifest, parseArchiveSpec, readArchiveManifest, resolveArchiveSource } from './source.mjs';
+import { checkArchiveManifest, checkSourceTree, parseArchiveSpec, parseGitSpec, readArchiveManifest,
+  readSourceTree, resolveArchiveSource, resolveGitSource } from './source.mjs';
 import { resolveGraph } from './graph.mjs';
 import { ARCHIVE_LIMITS, extractPackage } from './archive.mjs';
 import { transactionFor } from './store.mjs';
@@ -147,6 +148,44 @@ async function syncTree(path, budget, directoriesOnly = false) {
   try { await file.sync(); } finally { await file.close(); }
 }
 
+/**
+ * Download one self-contained archive and publish it as a one-node graph.
+ * [inspect] reads the downloaded archive and returns its manifest, its host
+ * edges and (for source trees) the tar root prefix to strip on extraction.
+ * The recorded integrity is the archive's own digest; trust comes from the
+ * HTTPS source URL, not from a registry.
+ */
+async function installArchiveSource({ tx, options, emit, manifest, dependencies, resolvedUrl, inspect }) {
+  const generation = tx.newGeneration();
+  const budget = { downloaded: 0, expanded: 0 };
+  await emit(`Downloading ${resolvedUrl}\n`, 'stdout');
+  const archivePath = join(generation, 'archive-0.tgz');
+  await downloadArchive(resolvedUrl, archivePath, options, budget);
+  const { expected, edges, rootPrefix } = await inspect(archivePath);
+  const integrity = await hashFile(archivePath);
+  const extracted = await extractPackage({ archivePath, integrity, stagingRoot: generation,
+    name: expected.name, version: expected.version, signal: options.signal,
+    ...(rootPrefix === undefined ? {} : { rootPrefix }) });
+  checkManifest(expected, extracted.manifest);
+  await rm(archivePath);
+  const destination = join(generation, 'package-0', 'node_modules', expected.name);
+  await directory(dirname(destination));
+  await rename(extracted.directory, destination);
+  await syncTree(destination, budget);
+  const node = { id: `${expected.name}@${expected.version}`, name: expected.name,
+    version: expected.version, resolved: resolvedUrl, integrity, manifest: extracted.manifest,
+    ...edges, directory: relative(generation, destination) };
+  const graph = { schema: 1, root: node.id, nodes: [node] };
+  await writeFile(join(generation, 'lock.json'), JSON.stringify(graph, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+  await syncTree(join(generation, 'lock.json'), budget);
+  await syncTree(generation, budget, true);
+  options.signal?.throwIfAborted();
+  tx.publish(expected.name, destination);
+  Object.defineProperty(dependencies, expected.name, { value: expected.version, enumerable: true, configurable: true });
+  tx.writeManifest({ ...manifest, dependencies });
+  await emit(`Saved ${node.id}; activation remains subject to host validation.\n`, 'stdout');
+}
+
 /** Manager owns the profile lock and transaction lifetime, including post-install validation. */
 export async function runProfileOperation(context, args, options) {
   const tx = transactionFor(context.dir);
@@ -171,11 +210,12 @@ export async function runProfileOperation(context, args, options) {
     if (!['add', 'remove'].includes(action) || typeof spec !== 'string' ||
         flags.some(flag => flag !== '--save-exact' && !/^--(?:config\.)?registry=/.test(flag)))
       throw registryError('Unsupported OHOS package operation');
-    let parsed, archive;
+    let parsed, archive, git;
     try { parsed = parseRegistrySpec(spec); }
     catch (error) {
       if (action !== 'add') throw error;
-      archive = parseArchiveSpec(spec);
+      try { archive = parseArchiveSpec(spec); }
+      catch { git = parseGitSpec(spec); }
     }
     const registryFlags = flags.filter(flag => /^--(?:config\.)?registry=/.test(flag));
     if (registryFlags.length > 1) throw registryError('Multiple registry arguments are unsupported');
@@ -190,40 +230,28 @@ export async function runProfileOperation(context, args, options) {
       tx.writeManifest({ ...manifest, dependencies });
       await emit(`Removed ${parsed.name}; previous files retained until a future process.\n`, 'stdout');
     } else if (archive) {
-      // A self-contained archive is a one-node graph: download, read its own
-      // manifest, then run the same extraction, checks and publication as a
-      // registry package. The recorded integrity is the archive's own digest;
-      // trust comes from the HTTPS source URL, not from a registry.
       const resolved = await resolveArchiveSource(archive, { fetchImpl: options.fetchImpl,
         signal: options.signal, timeoutMs: options.lookupTimeoutMs ?? 30000 });
-      const generation = tx.newGeneration();
-      const budget = { downloaded: 0, expanded: 0 };
-      await emit(`Downloading ${resolved.url}\n`, 'stdout');
-      const archivePath = join(generation, 'archive-0.tgz');
-      await downloadArchive(resolved.url, archivePath, options, budget);
-      const expected = await readArchiveManifest(archivePath, options.signal);
-      const edges = checkArchiveManifest(expected, options.hostPackages);
-      const integrity = await hashFile(archivePath);
-      const extracted = await extractPackage({ archivePath, integrity, stagingRoot: generation,
-        name: expected.name, version: expected.version, signal: options.signal });
-      checkManifest(expected, extracted.manifest);
-      await rm(archivePath);
-      const destination = join(generation, 'package-0', 'node_modules', expected.name);
-      await directory(dirname(destination));
-      await rename(extracted.directory, destination);
-      await syncTree(destination, budget);
-      const node = { id: `${expected.name}@${expected.version}`, name: expected.name,
-        version: expected.version, resolved: resolved.url, integrity, manifest: extracted.manifest,
-        ...edges, directory: relative(generation, destination) };
-      const graph = { schema: 1, root: node.id, nodes: [node] };
-      await writeFile(join(generation, 'lock.json'), JSON.stringify(graph, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
-      await syncTree(join(generation, 'lock.json'), budget);
-      await syncTree(generation, budget, true);
-      options.signal?.throwIfAborted();
-      tx.publish(expected.name, destination);
-      Object.defineProperty(dependencies, expected.name, { value: expected.version, enumerable: true, configurable: true });
-      tx.writeManifest({ ...manifest, dependencies });
-      await emit(`Saved ${node.id}; activation remains subject to host validation.\n`, 'stdout');
+      await installArchiveSource({ tx, options, emit, manifest, dependencies, resolvedUrl: resolved.url,
+        inspect: async archivePath => {
+          const expected = await readArchiveManifest(archivePath, options.signal);
+          return { expected, edges: checkArchiveManifest(expected, options.hostPackages) };
+        } });
+    } else if (git) {
+      // A git spec is translated, never cloned: the release archive for the
+      // ref when one exists, else the source archive when its tree runs as-is.
+      const resolved = await resolveGitSource(git, { fetchImpl: options.fetchImpl,
+        signal: options.signal, timeoutMs: options.lookupTimeoutMs ?? 30000 });
+      await installArchiveSource({ tx, options, emit, manifest, dependencies, resolvedUrl: resolved.url,
+        inspect: async archivePath => {
+          if (resolved.via === 'release') {
+            const expected = await readArchiveManifest(archivePath, options.signal);
+            return { expected, edges: checkArchiveManifest(expected, options.hostPackages) };
+          }
+          const tree = await readSourceTree(archivePath, options.signal);
+          return { expected: tree.manifest, edges: checkSourceTree(tree, options.hostPackages),
+            rootPrefix: tree.top };
+        } });
     } else {
       const client = createRegistry({ registry, fetchImpl: options.fetchImpl,
         signal: options.signal, timeoutMs: options.lookupTimeoutMs ?? 30000 });
