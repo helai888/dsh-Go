@@ -5,6 +5,7 @@ import 'dart:io';
 
 import 'package:dsh_app/links/app_links.dart';
 import 'package:dsh_app/links/share_intake.dart';
+import 'package:dsh_app/state/attachments.dart';
 import 'package:dsh_app/state/compose_inbox.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -76,6 +77,12 @@ Future<void> _tick() => Future<void>.delayed(Duration.zero);
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  setUpAll(() async {
+    // Shared files are staged on disk now; keep the staging area in a temp dir.
+    final staging = await Directory.systemTemp.createTemp('share-consumption-staging');
+    attachmentStagingRoot = () async => staging;
+  });
 
   test('OH files stay owned until the whole actual read completes; ACK is one ID only', () async {
     final input = await _input();
