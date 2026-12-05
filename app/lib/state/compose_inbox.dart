@@ -58,13 +58,15 @@ class ComposeRequest {
   /// Start dictation instead of showing the keyboard.
   final bool voice;
 
-  /// Reads a share's files (copied into the app cache by the native side)
-  /// into attachments, then deletes the copies: the bytes live in the draft.
+  /// Copies a share's files (placed in the app cache by the native side)
+  /// into the attachment staging directory, then deletes the copies: the
+  /// draft holds the staged files, not their bytes.
   ///
   /// [heldBytes] is what the target draft already holds and [maxBytes] is the
   /// budget of the composer it lands in (the web page takes far less than a
   /// chat message): both are checked before a file is read, so a share cannot
-  /// buffer bytes that the merge below would refuse anyway.
+  /// buffer bytes that the merge below would refuse anyway. A test seam
+  /// [read] keeps the in-memory form.
   static Future<ComposeRequest> fromShare(
     IncomingShare share, {
     Future<Uint8List> Function(String path)? read,
@@ -72,7 +74,6 @@ class ComposeRequest {
     int maxBytes = maxMessageBytes,
   }) async {
     try {
-      final load = read ?? (path) => File(path).readAsBytes();
       final attachments = <DraftAttachment>[];
       final problems = [for (final s in share.skipped) skippedText(s)];
       var used = heldBytes;
@@ -85,19 +86,21 @@ class ComposeRequest {
           if (read == null && share.consumption == null) _discard(file.path);
           continue;
         }
-        final Uint8List bytes;
+        final DraftAttachment attachment;
         try {
-          bytes = await load(file.path);
+          attachment = read != null
+              ? DraftAttachment.sniff(file.name, await read(file.path))
+              : await stageAttachmentFile(file.name, File(file.path));
         } catch (_) {
           problems.add(appL10n.stateShareReadFailed(file.name));
-          continue;
-        } finally {
           if (read == null && share.consumption == null) _discard(file.path);
+          continue;
         }
-        final attachment = DraftAttachment.sniff(file.name, bytes);
+        if (read == null && share.consumption == null) _discard(file.path);
         final problem = attachmentProblem(attachment) ?? attachmentBudgetProblem(used, attachment, limit: maxBytes);
         if (problem != null) {
           problems.add(problem);
+          await discardDraftFiles([attachment]);
         } else {
           attachments.add(attachment);
           used += attachment.size;
@@ -135,9 +138,11 @@ class ComposeRequest {
       return ComposeRequest(problems: [appL10n.stateAttachmentTotalLimit]);
     }
     try {
-      final bytes = await (read ?? (p) => File(p).readAsBytes())(path);
-      final attachment = DraftAttachment.sniff(name, bytes);
+      final attachment = read != null
+          ? DraftAttachment.sniff(name, await read(path))
+          : await stageAttachmentFile(name, File(path));
       final problem = attachmentProblem(attachment) ?? attachmentBudgetProblem(heldBytes, attachment, limit: maxBytes);
+      if (problem != null) await discardDraftFiles([attachment]);
       return problem == null ? ComposeRequest(attachments: [attachment]) : ComposeRequest(problems: [problem]);
     } catch (_) {
       return ComposeRequest(problems: [appL10n.stateShareReadFailed(name)]);
