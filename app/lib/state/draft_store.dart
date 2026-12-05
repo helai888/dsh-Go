@@ -113,9 +113,11 @@ class DraftStore extends Notifier<DraftState> {
   /// or the outgoing chat screen's save-on-selection/dispose callback.
   void forget(String key) {
     _forgotten.add(key);
+    final dropped = state.drafts[key];
     state = DraftState(drafts: Map.unmodifiable({...state.drafts}..remove(key)), loaded: state.loaded);
     _write?.cancel();
     _write = Timer(const Duration(milliseconds: 400), () => unawaited(flush()));
+    if (dropped != null) unawaited(discardDraftFiles(dropped.attachments));
   }
 
   /// Writes the texts now (also done 400 ms after the last change).
