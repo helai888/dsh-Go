@@ -34,6 +34,26 @@ export function parseArchiveSpec(raw) {
   throw registryError('Unsupported archive spec');
 }
 
+/**
+ * Parse a hosted git spec for a GitHub repository:
+ * `git+https://github.com/<owner>/<repo>[.git][#<ref>]`, where the ref is a
+ * commit SHA, a tag or a branch. Other git transports and hosts stay refused:
+ * this backend never clones, it translates the spec to an archive at install
+ * time (see resolveGitSource).
+ */
+export function parseGitSpec(raw) {
+  if (typeof raw !== 'string') throw registryError('Unsupported git spec');
+  const match = /^git\+https:\/\/github\.com\/([^/?#]+)\/([^/?#]+)(?:#([\s\S]+))?$/i.exec(raw.trim());
+  if (!match) throw registryError('Unsupported git spec');
+  let repo = match[2].replace(/\/+$/, '');
+  if (/\.git$/i.test(repo)) repo = repo.slice(0, -4);
+  const ref = match[3] === undefined ? undefined : decodeURIComponent(match[3]);
+  if (!githubSegment.test(match[1]) || !githubSegment.test(repo) ||
+      ref !== undefined && (ref === '' || ref.includes('\0')))
+    throw registryError('Unsupported git spec');
+  return { type: 'git', owner: match[1], repo, ...(ref === undefined ? {} : { ref }) };
+}
+
 async function readJsonBody(response, signal) {
   const reader = response.body?.getReader();
   if (!reader) throw registryError('GitHub returned an empty body');
@@ -98,8 +118,121 @@ export async function resolveArchiveSource(source, { fetchImpl = globalThis.fetc
   return { url: secureUrl(chosen.browser_download_url).href };
 }
 
+async function githubApi(path, { fetchImpl = globalThis.fetch, signal, timeoutMs = 30000 } = {}) {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  let response;
+  try {
+    response = await fetchImpl(`https://api.github.com${path}`, { signal: requestSignal, redirect: 'manual',
+      headers: { accept: 'application/vnd.github+json' } });
+  } catch (error) {
+    requestSignal.throwIfAborted();
+    throw registryError('GitHub lookup failed', 'ERR_PNPM_META_FETCH_FAIL');
+  }
+  if (!response.ok) {
+    const status = response.status;
+    await response.body?.cancel();
+    return { status, json: undefined };
+  }
+  try { return { status: response.status, json: await readJsonBody(response, requestSignal) }; }
+  catch (error) {
+    requestSignal.throwIfAborted();
+    if (error.code) throw error;
+    throw registryError('GitHub returned invalid metadata');
+  }
+}
+
+/** The tag whose target commit is [sha], or undefined when no tag points at it. */
+async function tagForCommit(api, base, sha) {
+  const refs = await api(`${base}/git/matching-refs/tags?per_page=100`);
+  if (refs.status !== 200 || !Array.isArray(refs.json)) return undefined;
+  for (const entry of refs.json) {
+    const object = entry?.object;
+    if (typeof entry?.ref !== 'string' || !entry.ref.startsWith('refs/tags/') ||
+        typeof object?.sha !== 'string') continue;
+    let commit = object.type === 'commit' ? object.sha : undefined;
+    if (commit === undefined && object.type === 'tag') {
+      const deref = await api(`${base}/git/tags/${object.sha}`);
+      if (deref.status === 200 && deref.json?.object?.type === 'commit') commit = deref.json.object.sha;
+    }
+    if (typeof commit === 'string' && commit.toLowerCase() === sha)
+      return entry.ref.slice('refs/tags/'.length);
+  }
+  return undefined;
+}
+
+/**
+ * Translate a parsed git spec into a downloadable archive. Preferred: the
+ * .tgz asset of the release for the spec's ref (a SHA ref is matched to a tag
+ * through the git refs API). Fallback: the codeload source archive for the
+ * ref, which the installer only accepts when the tree runs as-is.
+ */
+export async function resolveGitSource(source, { fetchImpl = globalThis.fetch, signal, timeoutMs = 30000 } = {}) {
+  const api = path => githubApi(path, { fetchImpl, signal, timeoutMs });
+  const base = `/repos/${source.owner}/${source.repo}`;
+  let tag;
+  if (source.ref !== undefined && /^[0-9a-f]{40}$/i.test(source.ref)) {
+    tag = await tagForCommit(api, base, source.ref.toLowerCase());
+  } else if (source.ref !== undefined) {
+    tag = source.ref;
+  }
+  let release;
+  if (tag !== undefined) {
+    const found = await api(`${base}/releases/tags/${encodeURIComponent(tag)}`);
+    if (found.status === 200) release = found.json;
+    else if (found.status !== 404)
+      throw registryError(`GitHub release lookup failed (HTTP ${found.status})`, 'ERR_PNPM_META_FETCH_FAIL');
+  } else if (source.ref === undefined) {
+    const found = await api(`${base}/releases/latest`);
+    if (found.status === 200) { release = found.json; tag = release?.tag_name; }
+    else if (found.status !== 404)
+      throw registryError(`GitHub release lookup failed (HTTP ${found.status})`, 'ERR_PNPM_META_FETCH_FAIL');
+  }
+  if (release) {
+    let name, version;
+    const manifest = await api(`${base}/contents/package.json?ref=${encodeURIComponent(tag)}`);
+    if (manifest.status === 200 && typeof manifest.json?.content === 'string') {
+      try {
+        const parsed = JSON.parse(Buffer.from(manifest.json.content, 'base64').toString('utf8'));
+        if (typeof parsed?.name === 'string') name = parsed.name;
+        if (typeof parsed?.version === 'string') version = parsed.version;
+      } catch { /* The asset preference falls back to the tag and repo name. */ }
+    }
+    version ??= typeof tag === 'string' ? tag.replace(/^v/, '') : undefined;
+    const assets = Array.isArray(release.assets) ? release.assets : [];
+    const candidates = assets.filter(asset => typeof asset?.name === 'string' &&
+      archiveExtension.test(asset.name) && typeof asset.browser_download_url === 'string');
+    const preferences = [
+      name !== undefined && version !== undefined && `${name}-${version}.tgz`,
+      name !== undefined && `${name}.tgz`,
+      version !== undefined && `${source.repo}-${version}.tgz`,
+      `${source.repo}.tgz`,
+      name !== undefined && version !== undefined && `${name}-${version}.tar.gz`,
+      name !== undefined && `${name}.tar.gz`,
+      `${source.repo}.tar.gz`,
+    ].filter(value => typeof value === 'string');
+    const chosen = preferences.map(preferred => candidates.find(asset => asset.name === preferred)).find(Boolean) ??
+      (candidates.length === 1 ? candidates[0] : undefined);
+    if (!chosen) {
+      throw registryError(candidates.length === 0
+        ? `${source.owner}/${source.repo} release ${tag} has no installable .tgz asset`
+        : `${source.owner}/${source.repo} release ${tag} has multiple .tgz assets (${candidates.map(asset => asset.name).join(', ')}); use a direct asset link`);
+    }
+    return { url: secureUrl(chosen.browser_download_url).href, via: 'release' };
+  }
+  let ref = source.ref;
+  if (ref === undefined) {
+    const repoInfo = await api(base);
+    if (repoInfo.status !== 200 || typeof repoInfo.json?.default_branch !== 'string')
+      throw registryError(`${source.owner}/${source.repo} has no release to install and its default branch could not be read`);
+    ref = repoInfo.json.default_branch;
+  }
+  return { url: `https://codeload.github.com/${source.owner}/${source.repo}/tar.gz/${encodeURIComponent(ref)}`,
+    via: 'codeload', ref };
+}
+
 /** Read only package/package.json out of a downloaded archive, bounded by the manifest limit. */
-export async function readArchiveManifest(archivePath, signal) {
+export async function readArchiveManifest(archivePath, signal, rootPrefix = 'package') {
   signal?.throwIfAborted();
   const file = await open(archivePath, constants.O_RDONLY | constants.O_NOFOLLOW);
   const controller = new AbortController();
@@ -123,7 +256,7 @@ export async function readArchiveManifest(archivePath, signal) {
       { signal: controller.signal }).catch(() => {});
     for await (const { header, body } of decoder.readable) {
       signal?.throwIfAborted();
-      if (header.name !== 'package/package.json' || header.type !== 'file') {
+      if (header.name !== `${rootPrefix}/package.json` || header.type !== 'file') {
         for await (const chunk of body) { void chunk; }
         continue;
       }
@@ -151,6 +284,118 @@ export async function readArchiveManifest(archivePath, signal) {
     signal?.removeEventListener('abort', abort);
     await file.close();
   }
+}
+
+/**
+ * Scan a codeload source archive: every entry must live under one top-level
+ * directory. Returns that directory, the parsed package.json at its root and
+ * the set of file paths relative to it.
+ */
+export async function readSourceTree(archivePath, signal) {
+  signal?.throwIfAborted();
+  const file = await open(archivePath, constants.O_RDONLY | constants.O_NOFOLLOW);
+  const controller = new AbortController();
+  const abort = () => controller.abort(signal?.reason);
+  signal?.addEventListener('abort', abort, { once: true });
+  let input, pipe, top, manifest;
+  const files = new Set();
+  try {
+    const decoder = createTarDecoder({ strict: true });
+    let expanded = 0, count = 0;
+    const counter = new Transform({ transform(chunk, encoding, callback) {
+      expanded += chunk.length;
+      callback(expanded > ARCHIVE_LIMITS.expandedBytes
+        ? registryError('Plugin archive exceeds installation byte limit') : null, chunk);
+    } });
+    input = file.createReadStream({ start: 0, autoClose: false, signal: controller.signal });
+    const gunzip = createGunzip();
+    input.on('error', error => gunzip.destroy(error));
+    gunzip.on('error', error => counter.destroy(error));
+    counter.on('error', () => { input.destroy(); gunzip.destroy(); });
+    pipe = Readable.toWeb(input.pipe(gunzip).pipe(counter)).pipeTo(decoder.writable,
+      { signal: controller.signal }).catch(() => {});
+    for await (const { header, body } of decoder.readable) {
+      signal?.throwIfAborted();
+      if (++count > ARCHIVE_LIMITS.entries) throw registryError('Plugin archive exceeds installation entry limit');
+      const slash = header.name.indexOf('/');
+      if (slash <= 0) throw registryError('Plugin source archive has no top-level directory');
+      const segment = header.name.slice(0, slash);
+      if (top === undefined) top = segment;
+      else if (segment !== top) throw registryError('Plugin source archive has multiple top-level directories');
+      const relative = header.name.slice(slash + 1);
+      if (header.type !== 'file') {
+        for await (const chunk of body) { void chunk; }
+        continue;
+      }
+      if (relative !== '') files.add(relative);
+      if (relative !== 'package.json') {
+        for await (const chunk of body) { void chunk; }
+        continue;
+      }
+      if (!Number.isSafeInteger(header.size) || header.size < 0 || header.size > ARCHIVE_LIMITS.manifestBytes)
+        throw registryError('Plugin archive manifest exceeds installation limit');
+      const chunks = [];
+      let written = 0;
+      for await (const chunk of body) {
+        written += chunk.length;
+        if (written > header.size) throw registryError('Plugin archive manifest length mismatch');
+        chunks.push(Buffer.from(chunk));
+      }
+      if (written !== header.size) throw registryError('Plugin archive manifest is truncated');
+      manifest = JSON.parse(Buffer.concat(chunks).toString('utf8').replace(/^\uFEFF/, ''));
+    }
+    if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest) ||
+        typeof manifest.name !== 'string' || typeof manifest.version !== 'string')
+      throw registryError('Plugin source archive has no readable package.json');
+    return { top, manifest, files };
+  } finally {
+    controller.abort();
+    input?.destroy();
+    await pipe;
+    signal?.removeEventListener('abort', abort);
+    await file.close();
+  }
+}
+
+function sourceEntryPoint(manifest, files) {
+  const clean = value => {
+    if (typeof value !== 'string' || value === '') return undefined;
+    const path = value.replace(/^\.\//, '');
+    return path === '' || path.split('/').includes('..') ? undefined : path;
+  };
+  const fromExports = value => {
+    const direct = clean(value);
+    if (direct) return direct;
+    if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+      for (const key of ['import', 'require', 'node', 'default']) {
+        const found = fromExports(value[key]);
+        if (found) return found;
+      }
+    }
+    return undefined;
+  };
+  const exported = manifest.exports !== null && typeof manifest.exports === 'object' && !Array.isArray(manifest.exports) &&
+      Object.hasOwn(manifest.exports, '.') ? manifest.exports['.'] : manifest.exports;
+  return fromExports(exported) ?? clean(manifest.main) ?? (files.has('index.js') ? 'index.js' : undefined);
+}
+
+/**
+ * A source tree installs only when it runs exactly as committed: its entry
+ * file is present, no install lifecycle scripts are declared, and every
+ * dependency resolves to the host (checkArchiveManifest's rule).
+ */
+export function checkSourceTree(tree, hostPackages = new Map()) {
+  const { manifest, files } = tree;
+  const entry = sourceEntryPoint(manifest, files);
+  if (entry === undefined)
+    throw registryError(`${manifest.name}: source tree declares no readable entry point (main/exports)`);
+  if (!files.has(entry))
+    throw registryError(`${manifest.name}: entry ${entry} is not present in the source tree at this ref`);
+  const scripts = manifest.scripts;
+  if (scripts !== null && typeof scripts === 'object' && !Array.isArray(scripts) &&
+      ['preinstall', 'install', 'postinstall'].some(key => Object.hasOwn(scripts, key)))
+    throw registryError(`${manifest.name}: source tree needs install scripts, which this host does not run; use its release archive instead`);
+  return checkArchiveManifest(manifest, hostPackages);
 }
 
 function compatiblePlatform(manifest) {
