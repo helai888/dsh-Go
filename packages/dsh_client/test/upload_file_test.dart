@@ -85,4 +85,61 @@ void main() {
     await expectLater(client.uploadFile('s1', tooLarge), throwsA(isA<DshProtocolException>()));
     expect(host.rpcCalls, isEmpty);
   });
+
+  test('uploadFileStreamed sends a chunked body to the streamed route', () async {
+    const total = 40 * 1024 * 1024;
+    host.uploadFileBinary = (sessionId, name, bytes) {
+      expect(sessionId, 's1');
+      expect(name, 'big.bin');
+      expect(bytes.length, total);
+      return staged('r3', name, bytes.length);
+    };
+    final client = await connect();
+    addTearDown(client.close);
+
+    // Generated chunk by chunk: the client never holds the whole file.
+    Stream<List<int>> chunks() async* {
+      var sent = 0;
+      while (sent < total) {
+        final n = total - sent < 256 * 1024 ? total - sent : 256 * 1024;
+        yield List<int>.filled(n, 7);
+        sent += n;
+      }
+    }
+
+    final receipt = await client.uploadFileStreamed('s1', chunks(), length: total, name: 'big.bin');
+    expect(receipt.receiptId, 'r3');
+    expect(host.binaryUploads.single, containsPair('name', 'big.bin'));
+    expect(host.rpcCalls, isEmpty);
+  });
+
+  test('uploadFileStreamed refuses past the inline bound when the Host lacks the route', () async {
+    final client = await connect();
+    addTearDown(client.close);
+
+    Stream<List<int>> chunks() async* {
+      yield List<int>.filled(1024, 1);
+    }
+
+    await expectLater(
+      client.uploadFileStreamed('s1', chunks(), length: 30 * 1024 * 1024 + 1, name: 'big.bin'),
+      throwsA(isA<DshProtocolException>()),
+    );
+    expect(host.rpcCalls, isEmpty);
+  });
+
+  test('uploadFileStreamed falls back to the inline call for a small body', () async {
+    host.handlers['fileUploads/upload'] = (args) {
+      final request = (args['request']! as Map).cast<String, Object?>();
+      expect(request['data'], base64Encode([5, 6]));
+      expect(request['name'], 'small.bin');
+      return staged('r4', 'small.bin', 2);
+    };
+    final client = await connect();
+    addTearDown(client.close);
+
+    final receipt = await client.uploadFileStreamed('s1', Stream.value([5, 6]), length: 2, name: 'small.bin');
+    expect(receipt.receiptId, 'r4');
+    expect(host.rpcCalls.map((call) => call['method']), contains('fileUploads/upload'));
+  });
 }
