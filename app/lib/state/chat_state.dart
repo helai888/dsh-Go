@@ -1322,8 +1322,14 @@ class ChatController extends Notifier<ChatState> {
         if (event.isHumanPrompt) ?event.requestId,
     };
     if (echoed.isEmpty) return;
+    final dropped = _pending.where((p) => echoed.contains(p.requestId)).toList();
     final rest = _pending.where((p) => !echoed.contains(p.requestId)).toList();
     if (rest.length != _pending.length) _pending = List.unmodifiable(rest);
+    // The message is in the log now; its staged files have been uploaded
+    // and the bubble renders the session's own copies from here on.
+    if (dropped.isNotEmpty) {
+      unawaited(discardDraftFiles([for (final p in dropped) ...p.attachments]));
+    }
   }
 
   /// Sends [text] with [attachments]; resolves to `false` when it could not be
@@ -1401,6 +1407,7 @@ class ChatController extends Notifier<ChatState> {
           // nothing went out, so nothing waits and nothing failed.
           _pending = List.unmodifiable(_pending.where((p) => p.requestId != requestId));
           state = state.copyWith(pending: _placePending());
+          unawaited(discardDraftFiles(attachments));
           return false;
         }
       }
@@ -1638,10 +1645,18 @@ class ChatController extends Notifier<ChatState> {
       _requireCurrent(operation);
       try {
         if (client.supportsEndpoint('fileUploads/upload')) {
-          final receipt = await client.uploadFile(sessionId, attachment.bytes, name: attachment.name);
+          // Staged files stream from disk; held bytes take the plain upload.
+          final receipt = attachment.isStaged
+              ? await client.uploadFileStreamed(
+                  sessionId,
+                  attachment.readStream(),
+                  length: attachment.size,
+                  name: attachment.name,
+                )
+              : await client.uploadFile(sessionId, attachment.bytes!, name: attachment.name);
           receipts.add(receipt.receiptId);
         } else {
-          final file = await client.uploadWorkspaceFile(sessionId, attachment.bytes, name: attachment.name);
+          final file = await client.uploadWorkspaceFile(sessionId, await attachment.readBytes(), name: attachment.name);
           paths.add(file.path);
         }
       } catch (e) {
@@ -1670,7 +1685,7 @@ class ChatController extends Notifier<ChatState> {
     final client = operation.client;
     final images = [
       for (final a in attachments)
-        if (a.isImage) PromptImage.fromBytes(a.bytes, mediaType: a.mediaType!, name: a.name),
+        if (a.isImage) PromptImage.fromBytes(await a.readBytes(), mediaType: a.mediaType!, name: a.name),
     ];
     Future<void> prompt(List<PromptImage> images, ({List<String> receipts, List<String> paths}) files) {
       _requireCurrent(operation);
