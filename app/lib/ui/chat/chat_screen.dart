@@ -1284,6 +1284,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
       ],
     );
     _saveDraft();
+    unawaited(discardDraftFiles([a]));
   }
 
   void _toast(String message) {
