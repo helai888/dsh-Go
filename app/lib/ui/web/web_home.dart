@@ -141,12 +141,12 @@ class _WebHomeState extends ConsumerState<WebHome> {
     final files = <({String name, String? type, String base64})>[];
     var bytes = 0;
     for (final a in compose.attachments) {
-      bytes += a.bytes.length;
+      bytes += a.size;
       if (bytes > maxWebComposeBytes) {
         problems.add(appL10n.webAttachmentTooLarge);
         break;
       }
-      files.add((name: a.name, type: a.mediaType, base64: base64Encode(a.bytes)));
+      files.add((name: a.name, type: a.mediaType, base64: base64Encode(await a.readBytes())));
     }
     final text = compose.text.trim();
     if (text.isEmpty && files.isEmpty) return _tell(problems);
