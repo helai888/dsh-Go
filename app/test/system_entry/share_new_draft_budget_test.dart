@@ -123,6 +123,12 @@ Future<void> _unmount(WidgetTester tester) async {
 }
 
 void main() {
+  setUpAll(() async {
+    // Shared files are staged on disk now; keep the staging area in a temp dir.
+    final staging = await Directory.systemTemp.createTemp('ios-share-staging');
+    attachmentStagingRoot = () async => staging;
+  });
+
   for (final platform in ['ios', 'android', 'ohos']) {
     for (final fullTarget in [false, true]) {
       testWidgets('$platform share budget follows target contract; fullTarget=$fullTarget', (tester) async {
