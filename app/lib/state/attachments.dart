@@ -6,10 +6,12 @@ import 'dart:typed_data';
 import 'package:dsh_client/dsh_client.dart' show ImageAttachment;
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/painting.dart' show ImageConfiguration, MemoryImage, ResizeImage, ResizeImagePolicy, imageCache;
+import 'package:flutter/painting.dart'
+    show FileImage, ImageConfiguration, MemoryImage, ResizeImage, ResizeImagePolicy, imageCache;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:image_picker/image_picker.dart';
+import 'package:path_provider/path_provider.dart';
 
 import '../l10n/l10n.dart';
 import 'attachment_files_ohos.dart';
@@ -21,24 +23,52 @@ import 'connection_state.dart';
 /// anything else is staged first (`fileUploads/upload`, or a streamed binary
 /// upload on hosts that support it) and referenced by its receipt. Which one
 /// is decided from the bytes, not the file name.
+///
+/// A picked file is copied into the app's staging directory and held by
+/// [path] only: its bytes are never read into memory whole, and sending
+/// streams them from disk. Small payloads assembled in memory (pasted or
+/// shared text, media handed back by the engine) keep their [bytes] instead.
 class DraftAttachment {
-  DraftAttachment({required this.name, required this.bytes, this.mediaType}) : id = _nextId++;
+  DraftAttachment({required this.name, this.bytes, this.path, int? size, this.mediaType})
+    : id = _nextId++,
+      size = size ?? bytes?.length ?? 0;
 
   factory DraftAttachment.sniff(String name, Uint8List bytes) =>
       DraftAttachment(name: name, bytes: bytes, mediaType: inlineImageType(bytes));
+
+  /// A picked file staged on disk at [path], of [size] bytes.
+  factory DraftAttachment.staged({required String name, required String path, required int size, String? mediaType}) =>
+      DraftAttachment(name: name, path: path, size: size, mediaType: mediaType);
 
   static int _nextId = 0;
 
   /// Stable within the app run; keys the tray and the optimistic bubble.
   final int id;
   final String name;
-  final Uint8List bytes;
+
+  /// Held bytes for in-memory payloads; null for staged files.
+  final Uint8List? bytes;
+
+  /// The staged file a picked attachment lives in; null for held bytes.
+  /// Deleted when the draft drops the attachment ([discardDraftFiles]).
+  final String? path;
 
   /// Set for inline images; null for files.
   final String? mediaType;
 
+  final int size;
+
   bool get isImage => mediaType != null;
-  int get size => bytes.length;
+  bool get isStaged => path != null;
+
+  /// The content in memory, read from the staged file when picked. Only
+  /// call this for payloads bounded elsewhere (inline images, workspace
+  /// publishing); sending a staged file streams it instead.
+  Future<Uint8List> readBytes() => bytes != null ? Future<Uint8List>.value(bytes!) : File(path!).readAsBytes();
+
+  /// The content as a stream: the staged file in chunks, or the held bytes
+  /// as one chunk.
+  Stream<List<int>> readStream() => path != null ? File(path!).openRead() : Stream<List<int>>.value(bytes!);
 }
 
 /// Valid file picks plus the first rejected item, so an unreadable or oversized
@@ -53,21 +83,123 @@ class PickedAttachments {
 /// DSH's inline image limit (`SessionProjections.imageLimits` default).
 const maxImageBytes = 20 * 1024 * 1024;
 
-/// Files stream to the engine (`/api/session/uploadFileBinary`), so the
-/// transfer holds about one copy of the file; the picker still keeps the
-/// staged bytes (about two while assembling), so one message also has
-/// [maxMessageBytes]. On a host without that route the client falls back to
-/// base64 and refuses what one RPC frame can't hold.
+/// The system share intake's per-file budget: the native side enforces it
+/// before a share's files reach the composer at all (its Kotlin constants
+/// match), and [ComposeRequest] keeps it as the share path's own budget.
+/// The composer itself stages picked files on disk and streams them to the
+/// engine, so it sets no byte limit for files.
 const maxFileBytes = 200 * 1024 * 1024;
 
 /// At most this many attachments per message (DSH allows 20 images).
 const maxAttachments = 9;
 
-/// Bytes one message's attachments may hold. The picker and the tray keep
-/// every file in memory until the message is sent, so the ceiling is the
-/// phone's heap rather than the Host; the share path's Kotlin budget
-/// (`MAX_TOTAL_BYTES`) matches this.
+/// The share intake's total budget, companion to [maxFileBytes]; the
+/// composer no longer holds a message's files in memory, so it is not a
+/// composer limit anymore.
 const maxMessageBytes = 400 * 1024 * 1024;
+
+/// What the OHOS native picker is told when no byte limit applies (its
+/// channel numbers are doubles; this stays exact and unreachable in
+/// practice).
+const unboundedAttachmentBytes = 1 << 40;
+
+/// Where picked files are staged until their message is sent. Tests point
+/// it at a temporary directory.
+Future<Directory> Function() attachmentStagingRoot = () async {
+  final base = await getTemporaryDirectory();
+  return Directory('${base.path}/dsh-attachments');
+};
+
+Future<Directory>? _stagingReady;
+
+/// The staging directory, cleared of the previous run's leftovers on first
+/// use: attachments never survive a restart (see DraftStore), so anything
+/// already there is garbage from a run that ended mid-draft.
+Future<Directory> stagingDirectory() => _stagingReady ??= () async {
+  final dir = await attachmentStagingRoot();
+  try {
+    await for (final entity in dir.list()) {
+      await entity.delete(recursive: true);
+    }
+  } on FileSystemException {
+    // First run: the directory does not exist yet.
+  }
+  await dir.create(recursive: true);
+  return dir;
+}();
+
+int _stageSerial = 0;
+
+/// Copies [source] into the staging directory, sniffing the image type from
+/// its first bytes. Returns the staged file, its size and its media type.
+Future<({File file, int size, String? mediaType})> stageAttachmentStream(String name, Stream<List<int>> source) async {
+  final dir = await stagingDirectory();
+  final safe = name.replaceAll(RegExp(r'[/\\]'), '_');
+  final file = File('${dir.path}/${DateTime.now().microsecondsSinceEpoch}-${_stageSerial++}-$safe');
+  final sink = file.openWrite();
+  final prefix = Uint8List(12);
+  var prefixLength = 0;
+  var size = 0;
+  try {
+    await for (final chunk in source) {
+      final take = (prefix.length - prefixLength).clamp(0, chunk.length);
+      if (take > 0) {
+        prefix.setRange(prefixLength, prefixLength + take, chunk);
+        prefixLength += take;
+      }
+      size += chunk.length;
+      sink.add(chunk);
+    }
+    await sink.flush();
+    await sink.close();
+  } catch (_) {
+    try {
+      await sink.close();
+    } catch (_) {
+      // Already closed; the partial file goes away either way.
+    }
+    try {
+      await file.delete();
+    } catch (_) {
+      // A later staging sweep removes what this could not.
+    }
+    rethrow;
+  }
+  return (
+    file: file,
+    size: size,
+    mediaType: inlineImageType(Uint8List.sublistView(prefix, 0, prefixLength)),
+  );
+}
+
+/// Stages a file already on disk (a photo pick, a share's cached copy).
+Future<DraftAttachment> stageAttachmentFile(String name, File source) async {
+  final staged = await stageAttachmentStream(name, source.openRead());
+  return DraftAttachment.staged(name: name, path: staged.file.path, size: staged.size, mediaType: staged.mediaType);
+}
+
+/// Deletes the staged files of [attachments] (held bytes have none). A
+/// file that is already gone is not an error: cleanup races are expected
+/// when a draft is dropped in several places at once.
+Future<void> discardDraftFiles(Iterable<DraftAttachment> attachments) async {
+  for (final a in attachments) {
+    final path = a.path;
+    if (path == null) continue;
+    try {
+      await File(path).delete();
+    } catch (_) {
+      // Already deleted, or the staging sweep gets it next run.
+    }
+  }
+}
+
+/// A draft image's provider, decoded at [width] when given: staged files
+/// decode from disk at that size instead of loading the whole image, held
+/// bytes decode from memory.
+ImageProvider draftImageProvider(DraftAttachment a, {int? width}) {
+  final ImageProvider provider = a.path != null ? FileImage(File(a.path!)) : MemoryImage(a.bytes!);
+  return width == null ? provider : ResizeImage(provider, width: width, policy: ResizeImagePolicy.fit);
+}
 
 /// Media type when [bytes] is an image DSH accepts inline, else null.
 String? inlineImageType(Uint8List bytes) {
@@ -98,19 +230,18 @@ String formatBytes(int bytes) {
   return '${mb < 10 ? mb.toStringAsFixed(1) : mb.round()} MB';
 }
 
-/// Why [a] can't be attached, or null when it can.
+/// Why [a] can't be attached, or null when it can. Files have no byte
+/// limit (they are staged on disk and streamed); images keep DSH's inline
+/// limit.
 String? attachmentProblem(DraftAttachment a) {
   if (a.size == 0) return appL10n.stateAttachmentEmpty(a.name);
   if (a.isImage && a.size > maxImageBytes) {
     return appL10n.stateAttachmentImageLimit(a.name);
   }
-  if (!a.isImage && a.size > maxFileBytes) {
-    return appL10n.stateAttachmentFileLimit(a.name);
-  }
   return null;
 }
 
-/// Bytes held by [attachments], counted against [maxMessageBytes].
+/// Total size of [attachments], for carriers that still budget bytes.
 int totalAttachmentBytes(Iterable<DraftAttachment> attachments) {
   var total = 0;
   for (final a in attachments) {
@@ -120,19 +251,19 @@ int totalAttachmentBytes(Iterable<DraftAttachment> attachments) {
 }
 
 /// Why [a] can't join a message already holding [heldBytes], or null when it
-/// fits. Checked in every path that grows the tray, so repeated picks cannot
-/// pile past [maxMessageBytes] (or [limit], a smaller carrier such as the web
-/// page's composer).
-String? attachmentBudgetProblem(int heldBytes, DraftAttachment a, {int limit = maxMessageBytes}) =>
-    heldBytes + a.size > limit ? appL10n.stateAttachmentTotalLimit : null;
+/// fits. The composer sets no total (files are staged on disk, not held), so
+/// only a caller that names a [limit] — a smaller carrier such as the web
+/// page's composer, or the share intake's own budget — is refused.
+String? attachmentBudgetProblem(int heldBytes, DraftAttachment a, {int? limit}) =>
+    limit != null && heldBytes + a.size > limit ? appL10n.stateAttachmentTotalLimit : null;
 
 /// The system pickers behind the composer's ＋ menu. Tests swap in a fake.
 abstract class AttachmentPicker {
   Future<List<DraftAttachment>> pickImages({required int limit});
   Future<DraftAttachment?> takePhoto();
 
-  /// [heldBytes] is what the tray already holds: the picker refuses to retain
-  /// more once the message's byte budget is spent, before opening a file.
+  /// [heldBytes] is what the tray already holds; kept for callers that track
+  /// it, though picks are staged on disk and no longer refused for size.
   Future<PickedAttachments> pickFiles({int limit = maxAttachments, int heldBytes = 0});
 
   /// A small text file (an SSH private key); null when cancelled.
@@ -157,7 +288,7 @@ class DeviceAttachmentPicker implements AttachmentPicker {
       // No location/EXIF access needed: skips the media-location permission.
       requestFullMetadata: false,
     );
-    return [for (final x in picked.take(limit)) DraftAttachment.sniff(x.name, await x.readAsBytes())];
+    return [for (final x in picked.take(limit)) await stageAttachmentFile(x.name, File(x.path))];
   }
 
   @override
@@ -170,7 +301,7 @@ class DeviceAttachmentPicker implements AttachmentPicker {
       requestFullMetadata: false,
     );
     if (x == null) return null;
-    return DraftAttachment.sniff(x.name, await x.readAsBytes());
+    return stageAttachmentFile(x.name, File(x.path));
   }
 
   @override
@@ -197,78 +328,81 @@ class _AttachmentFileInput {
   final Stream<Uint8List> Function() readAsByteStream;
 }
 
+/// Streams each pick into the staging directory. [heldBytes] no longer
+/// gates anything (files are not held in memory); it stays in the picker
+/// API for callers that still track it.
 Future<PickedAttachments> _readAttachmentFiles(
   Iterable<_AttachmentFileInput> picked, {
   required int limit,
   required int heldBytes,
 }) async {
   final accepted = <DraftAttachment>[];
-  // Bytes already in the tray plus what this pick has retained so far: the
-  // budget covers the whole message, not one picker invocation.
-  var usedBytes = heldBytes;
   String? problem;
   for (final file in picked) {
     if (accepted.length >= limit) {
       problem ??= appL10n.chatAttachmentLimit(maxAttachments);
       break;
     }
-    // Metadata can reject an oversized file without opening it, but cannot
-    // authorize a read: content providers may omit it or report a stale size.
+    // Metadata cannot authorize a read (providers omit it or report stale
+    // sizes); it only shortens the image check below once the true prefix
+    // is known. The copy itself measures the real size.
     final length = file.lengthSync();
-    if (length != null && length > maxFileBytes) {
-      problem ??= appL10n.stateAttachmentFileLimit(file.name);
-      continue;
-    }
-    if (length != null && usedBytes + length > maxMessageBytes) {
-      problem ??= appL10n.stateAttachmentTotalLimit;
-      continue;
-    }
-    final bytes = BytesBuilder(copy: false);
+    final dir = await stagingDirectory();
+    final safe = file.name.replaceAll(RegExp(r'[/\\]'), '_');
+    final stagedFile = File('${dir.path}/${DateTime.now().microsecondsSinceEpoch}-${_stageSerial++}-$safe');
+    final sink = stagedFile.openWrite();
     final prefix = Uint8List(12);
     var prefixLength = 0;
+    var stagedSize = 0;
     String? mediaType;
-    var tooLarge = false;
-    var overMessageBudget = false;
+    var imageTooLarge = false;
+    var failed = false;
     try {
       await for (final chunk in file.readAsByteStream()) {
         // Signatures may span chunks. Inspect only the small prefix before
-        // retaining a chunk, and use image limits even with a misleading name.
+        // copying a chunk, and use image limits even with a misleading name.
         final take = (prefix.length - prefixLength).clamp(0, chunk.length);
-        prefix.setRange(prefixLength, prefixLength + take, chunk);
-        prefixLength += take;
+        if (take > 0) {
+          prefix.setRange(prefixLength, prefixLength + take, chunk);
+          prefixLength += take;
+        }
         mediaType = inlineImageType(Uint8List.sublistView(prefix, 0, prefixLength));
-        final budget = mediaType == null ? maxFileBytes : maxImageBytes;
-        if ((length != null && length > budget) || chunk.length > budget - bytes.length) {
-          tooLarge = true;
-          break; // Cancels the stream without retaining the excess chunk.
+        if (mediaType != null &&
+            ((length != null && length > maxImageBytes) || chunk.length > maxImageBytes - stagedSize)) {
+          imageTooLarge = true;
+          break; // Cancels the stream without copying the excess chunk.
         }
-        if (chunk.length > maxMessageBytes - usedBytes - bytes.length) {
-          tooLarge = true;
-          overMessageBudget = true;
-          break;
-        }
-        bytes.add(chunk);
+        stagedSize += chunk.length;
+        sink.add(chunk);
       }
     } on Exception {
-      // Partial bytes are not an attachment and have not consumed usedBytes.
+      failed = true;
+    } finally {
+      try {
+        await sink.flush();
+        await sink.close();
+      } catch (_) {
+        // A failed copy is reported below either way.
+      }
+    }
+    final staged = DraftAttachment.staged(name: file.name, path: stagedFile.path, size: stagedSize, mediaType: mediaType);
+    if (failed) {
+      // A partial copy is not an attachment.
       problem ??= appL10n.stateShareReadFailed(file.name);
+      await discardDraftFiles([staged]);
       continue;
     }
-    if (tooLarge) {
-      problem ??= overMessageBudget
-          ? appL10n.stateAttachmentTotalLimit
-          : (mediaType == null
-                ? appL10n.stateAttachmentFileLimit(file.name)
-                : appL10n.stateAttachmentImageLimit(file.name));
+    if (imageTooLarge) {
+      problem ??= appL10n.stateAttachmentImageLimit(file.name);
+      await discardDraftFiles([staged]);
       continue;
     }
-    final attachment = DraftAttachment(name: file.name, bytes: bytes.takeBytes(), mediaType: mediaType);
-    final issue = attachmentProblem(attachment) ?? attachmentBudgetProblem(usedBytes, attachment);
+    final issue = attachmentProblem(staged);
     if (issue != null) {
       problem ??= issue;
+      await discardDraftFiles([staged]);
     } else {
-      accepted.add(attachment);
-      usedBytes += attachment.size;
+      accepted.add(staged);
     }
   }
   return PickedAttachments(accepted, problem: problem);
@@ -301,11 +435,10 @@ class OhosAttachmentPicker extends DeviceAttachmentPicker {
   @override
   Future<PickedAttachments> pickFiles({int limit = maxAttachments, int heldBytes = 0}) async {
     if (limit <= 0) return PickedAttachments(const [], problem: appL10n.chatAttachmentLimit(maxAttachments));
-    if (heldBytes >= maxMessageBytes) return PickedAttachments(const [], problem: appL10n.stateAttachmentTotalLimit);
     return _files.consume(
       limit: limit.clamp(1, maxAttachments),
-      maxFileBytes: maxFileBytes,
-      maxTotalBytes: (maxMessageBytes - heldBytes).clamp(0, maxMessageBytes),
+      maxFileBytes: unboundedAttachmentBytes,
+      maxTotalBytes: unboundedAttachmentBytes,
       maxImageBytes: maxImageBytes,
       allowEmpty: false,
       use: (entries) async {
@@ -338,8 +471,8 @@ class OhosAttachmentPicker extends DeviceAttachmentPicker {
   @override
   Future<String?> pickTextFile({int maxBytes = 64 * 1024}) async => _files.consume(
     limit: 1,
-    maxFileBytes: maxBytes.clamp(0, maxFileBytes),
-    maxTotalBytes: maxBytes.clamp(0, maxFileBytes),
+    maxFileBytes: maxBytes,
+    maxTotalBytes: maxBytes,
     maxImageBytes: 0,
     allowEmpty: true,
     use: (entries) async {
