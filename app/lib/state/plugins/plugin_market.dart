@@ -29,15 +29,19 @@ typedef MarketFile = ({String? text, String? etag});
 typedef MarketFileFetcher = Future<MarketFile> Function(Uri url, {String? etag});
 
 /// GETs [url], with `If-None-Match: [etag]` when given.
+///
+/// Catalog reads only, so the budgets are short: a black-holed host must
+/// not hold the market page for tens of seconds. Plugin downloads proper
+/// go through the install path, not this function.
 Future<MarketFile> fetchMarketFile(Uri url, {String? etag}) async {
   final http = HttpClient()
-    ..connectionTimeout = const Duration(seconds: 15)
+    ..connectionTimeout = const Duration(seconds: 5)
     ..userAgent = 'dsh-app';
   try {
     final request = await http.getUrl(url);
     request.headers.set(HttpHeaders.acceptHeader, 'application/json');
     if (etag != null) request.headers.set(HttpHeaders.ifNoneMatchHeader, etag);
-    final response = await request.close().timeout(const Duration(seconds: 30));
+    final response = await request.close().timeout(const Duration(seconds: 8));
     if (etag != null && response.statusCode == HttpStatus.notModified) {
       await response.drain<void>();
       return (text: null, etag: etag);
@@ -54,7 +58,7 @@ Future<MarketFile> fetchMarketFile(Uri url, {String? etag}) async {
           }
           return buffer..write(chunk);
         })
-        .timeout(const Duration(seconds: 60));
+        .timeout(const Duration(seconds: 20));
     return (text: text.toString(), etag: response.headers.value(HttpHeaders.etagHeader));
   } on SocketException {
     throw MarketFetchException(appL10n.stateMarketUnreachable);
@@ -178,11 +182,83 @@ class MarketCatalog {
   ];
 }
 
+const _dshfindCopyKey = 'market.dshfind';
+
+typedef DshfindMarketFetcher = Future<MarketCatalog> Function();
+
+/// The last dshfind index that read well, kept between sessions.
+typedef _DshfindCopy = ({String index, String? etag, DateTime at});
+
+Future<_DshfindCopy?> _readDshfindCopy() async {
+  try {
+    final json =
+        jsonDecode((await SharedPreferences.getInstance()).getString(_dshfindCopyKey)!) as Map<String, Object?>;
+    return (index: json['index']! as String, etag: json['etag'] as String?, at: DateTime.parse(json['at']! as String));
+  } catch (_) {
+    return null; // none yet, or unreadable: as if none
+  }
+}
+
+Future<void> _writeDshfindCopy(_DshfindCopy copy) async {
+  try {
+    await (await SharedPreferences.getInstance()).setString(
+      _dshfindCopyKey,
+      jsonEncode({'index': copy.index, 'etag': copy.etag, 'at': copy.at.toUtc().toIso8601String()}),
+    );
+  } catch (_) {
+    // No preferences (tests without a mock): the next session asks again.
+  }
+}
+
+Future<MarketCatalog> _dshfindCatalog(String index) async {
+  final url = Uri.parse(dshfindIndexUrl);
+  return MarketCatalog(await Isolate.run(() => parseMarketIndexText(index, url)));
+}
+
+/// The dshfind catalog: the copy on the phone while it is younger than
+/// [officialMarketFresh] (unless [refresh]); else the index, revalidated
+/// with the copy's ETag (304: still current); else, offline, the copy at
+/// any age. Without a copy, failures fail.
+Future<MarketCatalog> fetchDshfindMarket({MarketFileFetcher get = fetchMarketFile, bool refresh = false}) async {
+  final copy = await _readDshfindCopy();
+  if (copy != null && !refresh && DateTime.now().difference(copy.at) < officialMarketFresh) {
+    return _dshfindCatalog(copy.index);
+  }
+  try {
+    final file = await get(Uri.parse(dshfindIndexUrl), etag: copy?.etag);
+    final index = file.text ?? copy!.index;
+    await _writeDshfindCopy((index: index, etag: file.etag, at: DateTime.now()));
+    return _dshfindCatalog(index);
+  } on Object {
+    if (copy != null) return _dshfindCatalog(copy.index);
+    rethrow;
+  }
+}
+
+/// The first read in a session answers from the copy on the phone at any
+/// age — the list renders at once — and, when the copy is stale, refreshes
+/// it in the background for the next read. A later read (pull to refresh,
+/// 重试) asks the server, still falling back to the copy offline.
+final dshfindMarketFetcherProvider = Provider<DshfindMarketFetcher>((ref) {
+  final get = ref.watch(marketFileFetcherProvider);
+  var reads = 0;
+  return () async {
+    final copy = await _readDshfindCopy();
+    if (copy != null && reads++ == 0) {
+      if (DateTime.now().difference(copy.at) >= officialMarketFresh) {
+        unawaited(fetchDshfindMarket(get: get, refresh: true).then((_) {}, onError: (Object _) {}));
+      }
+      return _dshfindCatalog(copy.index);
+    }
+    return fetchDshfindMarket(get: get, refresh: reads > 0);
+  };
+});
+
 /// Fetched once per app session (kept in memory); `ref.invalidate` reloads.
-final marketCatalogProvider = FutureProvider<MarketCatalog>((ref) async {
-  final index = await ref.watch(marketIndexFetcherProvider)(Uri.parse(dshfindIndexUrl));
-  return MarketCatalog(index);
-}, retry: (_, _) => null);
+final marketCatalogProvider = FutureProvider<MarketCatalog>(
+  (ref) => ref.watch(dshfindMarketFetcherProvider)(),
+  retry: (_, _) => null,
+);
 
 // ── Official index ───────────────────────────────────────────────────────────
 
@@ -192,8 +268,8 @@ final marketCatalogProvider = FutureProvider<MarketCatalog>((ref) async {
 /// index is the Worker's (this URL resolves its links).
 const officialIndexUrl = 'https://go.chimneys.ai/market/index.json';
 
-/// Where both files are read, in turn: the public bucket the Worker's cron
-/// writes (no Worker request), then the Worker.
+/// Where both files are read, raced in parallel: the public bucket the
+/// Worker's cron writes (no Worker request), and the Worker.
 const officialMarketBases = ['https://dl.chimneys.ai/market/', 'https://go.chimneys.ai/market/'];
 
 /// How long the copy on the phone is used without asking the server.
@@ -251,7 +327,10 @@ Future<MarketCatalog> _officialCatalog(String index, MarketSidecar sidecar) asyn
 /// network problem doesn't pass for 暂无. The pair is kept when every plugin
 /// has its listing for the pinned version (the edge may briefly serve one
 /// file newer than the other).
-Future<MarketCatalog> _readOfficial(String base, MarketFileFetcher get, _OfficialCopy? copy) async {
+/// [claimCopy], when given, is called at the copy write: only the first
+/// racing base to finish may renew the copy on the phone, so a slower base
+/// can't put its older pair back over the winner's.
+Future<MarketCatalog> _readOfficial(String base, MarketFileFetcher get, _OfficialCopy? copy, {bool Function()? claimCopy}) async {
   final sidecarFile = get(Uri.parse('${base}dsh-go.json'), etag: copy?.sidecarTag);
   unawaited(sidecarFile.then((_) {}, onError: (Object _) {}));
   final indexFile = await get(Uri.parse('${base}index.json'), etag: copy?.indexTag);
@@ -270,7 +349,7 @@ Future<MarketCatalog> _readOfficial(String base, MarketFileFetcher get, _Officia
     if (!_notPublished(error)) rethrow;
   }
   final catalog = await _officialCatalog(index, sidecar);
-  if (sidecarText != null && catalog.entries.every((e) => e.listing != null)) {
+  if (sidecarText != null && catalog.entries.every((e) => e.listing != null) && (claimCopy == null || claimCopy())) {
     await _writeOfficialCopy((
       index: index,
       indexTag: indexFile.etag,
@@ -282,9 +361,38 @@ Future<MarketCatalog> _readOfficial(String base, MarketFileFetcher get, _Officia
   return catalog;
 }
 
+/// Every base failed; [errors] is in [officialMarketBases] order.
+class _OfficialBasesFailed implements Exception {
+  const _OfficialBasesFailed(this.errors);
+  final List<Object?> errors;
+}
+
+/// Races one read per base; the first complete catalog wins. A losing read
+/// runs to its end (it may still renew the copy on the phone) but its
+/// result and errors are dropped.
+Future<MarketCatalog> _raceOfficialBases(List<Future<MarketCatalog>> attempts) {
+  final completer = Completer<MarketCatalog>();
+  final errors = List<Object?>.filled(attempts.length, null);
+  var failed = 0;
+  for (var i = 0; i < attempts.length; i++) {
+    attempts[i].then(
+      (catalog) {
+        if (!completer.isCompleted) completer.complete(catalog);
+      },
+      onError: (Object error) {
+        errors[i] = error;
+        if (!completer.isCompleted && ++failed == attempts.length) {
+          completer.completeError(_OfficialBasesFailed(errors));
+        }
+      },
+    );
+  }
+  return completer.future;
+}
+
 /// The official catalog: the copy on the phone while it is younger than
-/// [officialMarketFresh] (unless [refresh]); else both files from the first
-/// of [officialMarketBases] that serves them, sending the copy's ETags (304:
+/// [officialMarketFresh] (unless [refresh]); else both files from whichever
+/// of [officialMarketBases] answers first, sending the copy's ETags (304:
 /// still current); else, offline, the copy at any age. Without a copy, an
 /// index published nowhere (404) is an empty market and other failures fail.
 Future<MarketCatalog> fetchOfficialMarket({MarketFileFetcher get = fetchMarketFile, bool refresh = false}) async {
@@ -293,12 +401,19 @@ Future<MarketCatalog> fetchOfficialMarket({MarketFileFetcher get = fetchMarketFi
     return _officialCatalog(copy.index, parseMarketSidecarText(copy.sidecar));
   }
   Object? failure;
-  for (final base in officialMarketBases) {
-    try {
-      return await _readOfficial(base, get, copy);
-    } on Object catch (error) {
-      failure = error;
-    }
+  var copyClaimed = false;
+  bool claimCopy() {
+    if (copyClaimed) return false;
+    copyClaimed = true;
+    return true;
+  }
+
+  try {
+    return await _raceOfficialBases([
+      for (final base in officialMarketBases) _readOfficial(base, get, copy, claimCopy: claimCopy),
+    ]);
+  } on _OfficialBasesFailed catch (error) {
+    failure = error.errors.last;
   }
   if (copy != null) return _officialCatalog(copy.index, parseMarketSidecarText(copy.sidecar));
   if (_notPublished(failure)) {
