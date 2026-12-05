@@ -7,7 +7,7 @@ import 'package:dsh_client/dsh_client.dart' show ImageAttachment;
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/painting.dart'
-    show FileImage, ImageConfiguration, MemoryImage, ResizeImage, ResizeImagePolicy, imageCache;
+    show FileImage, ImageConfiguration, ImageProvider, MemoryImage, ResizeImage, ResizeImagePolicy, imageCache;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:image_picker/image_picker.dart';
