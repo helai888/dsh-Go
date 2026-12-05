@@ -1,6 +1,7 @@
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { createRegistry, parseRegistrySpec } from './registry.mjs';
+import { parseArchiveSpec } from './source.mjs';
 import { runProfileOperation } from './installer.mjs';
 import { beginTransaction, recoverProfile, transactionFor } from './store.mjs';
 import { installPluginResolution } from './resolution.mjs';
@@ -15,7 +16,8 @@ export function createPluginBackend({ fetchImpl = globalThis.fetch } = {}) {
     restore(dir) { transactionFor(dir).rollbackAttempt(); },
     registry() { return 'https://registry.npmjs.org/'; },
     accepts(spec) {
-      try { parseRegistrySpec(spec); return true; } catch { return false; }
+      try { parseRegistrySpec(spec); return true; } catch {}
+      try { parseArchiveSpec(spec); return true; } catch { return false; }
     },
     async view(dir, spec, options) {
       try {
