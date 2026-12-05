@@ -105,7 +105,7 @@ class ComposerTray extends StatelessWidget {
               ? _Thumb(
                   size: const Size.square(56),
                   heroTag: 'draft-${a.id}',
-                  image: MemoryImage(a.bytes),
+                  image: draftImageProvider(a),
                   onTap: () => openAttachmentGallery(context, gallery, initialPage: images.indexOf(a)),
                 )
               : FileCard(name: a.name, bytes: a.size, height: 56, tinted: true);
@@ -130,7 +130,7 @@ class ComposerTray extends StatelessWidget {
 
 List<ViewerImage> _draftGallery(Iterable<DraftAttachment> images) => [
   for (final image in images)
-    ViewerImage(name: image.name, image: MemoryImage(image.bytes), heroTag: 'draft-${image.id}'),
+    ViewerImage(name: image.name, image: draftImageProvider(image), heroTag: 'draft-${image.id}'),
 ];
 
 /// How far the remove badge sticks out past a tray tile's corner.
@@ -212,7 +212,7 @@ class SentAttachments extends StatelessWidget {
         _Thumb(
           size: single ? null : const Size.square(88),
           heroTag: 'draft-${draftImages[i].id}',
-          image: MemoryImage(draftImages[i].bytes),
+          image: draftImageProvider(draftImages[i]),
           onTap: () => openAttachmentGallery(context, gallery, initialPage: i),
         ),
       for (var i = 0; i < images.length; i++)
