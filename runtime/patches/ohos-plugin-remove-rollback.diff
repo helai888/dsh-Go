@@ -1,6 +1,6 @@
 --- a/node_modules/@deepseek-ai/dsh-plugin-manager/lib/index.js
 +++ b/node_modules/@deepseek-ai/dsh-plugin-manager/lib/index.js
-@@ -3448,9 +3448,13 @@
+@@ -3456,9 +3456,13 @@
  							result.error = managementError(error);
  							if (previousPatches !== void 0) {
  								try {
