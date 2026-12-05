@@ -31,6 +31,12 @@ class _Drafts extends DraftStore {
 }
 
 void main() {
+  setUpAll(() async {
+    // Shared files are staged on disk now; keep the staging area in a temp dir.
+    final staging = await Directory.systemTemp.createTemp('compose-inbox-staging');
+    attachmentStagingRoot = () async => staging;
+  });
+
   group('fromShare', () {
     test('reads the files, keeps the text, and lists what did not come', () async {
       final read = <String>[];
@@ -75,7 +81,7 @@ void main() {
           files: [SharedFile(path: file.path, name: 'a.png')],
         ),
       );
-      expect(request.attachments.single.bytes, _png);
+      expect(await request.attachments.single.readBytes(), _png);
       expect(file.existsSync(), isFalse);
       expect(slot.existsSync(), isFalse);
     });
