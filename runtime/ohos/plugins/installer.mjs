@@ -1,8 +1,10 @@
-import { constants } from 'node:fs';
+import { constants, createReadStream } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { lstat, mkdir, mkdtemp, open, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, relative } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { createRegistry, parseRegistrySpec, registryError, secureUrl } from './registry.mjs';
+import { checkArchiveManifest, parseArchiveSpec, readArchiveManifest, resolveArchiveSource } from './source.mjs';
 import { resolveGraph } from './graph.mjs';
 import { ARCHIVE_LIMITS, extractPackage } from './archive.mjs';
 import { transactionFor } from './store.mjs';
@@ -56,6 +58,72 @@ async function download(node, path, options, budget) {
   }
 }
 
+async function writeDownload(response, path, options, budget, signal) {
+  const reader = response.body?.getReader();
+  if (!reader) throw registryError('Package download returned an empty body');
+  let file, bytes = 0;
+  try {
+    file = await open(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+    for (;;) {
+      signal.throwIfAborted();
+      const { value, done } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength; budget.downloaded += value.byteLength;
+      if (bytes > ARCHIVE_LIMITS.compressedBytes || budget.downloaded > generationBytes)
+        throw registryError('Plugin download exceeds installation byte limit');
+      await file.writeFile(value);
+    }
+  } catch (error) {
+    signal.throwIfAborted();
+    if (error.code?.startsWith('ERR_OHOS_PLUGIN_') || ['ENOSPC', 'EACCES', 'EPERM', 'EIO', 'EMFILE'].includes(error.code)) throw error;
+    throw registryError('Package download stream failed', 'ERR_PNPM_META_FETCH_FAIL');
+  } finally {
+    await reader.cancel().catch(() => {}); reader.releaseLock(); await file?.close();
+  }
+}
+
+// Archive hosts (GitHub release assets above all) answer with a redirect to
+// the stored object. Follow a short HTTPS-only chain; the entry URL itself
+// still has to pass secureUrl before the first hop.
+async function downloadArchive(url, path, options, budget) {
+  const timeout = AbortSignal.timeout(options.lookupTimeoutMs ?? 30000);
+  const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+  signal.throwIfAborted();
+  let current = secureUrl(url).href;
+  for (let hop = 0; hop <= 3; hop++) {
+    let response;
+    try {
+      response = await (options.fetchImpl ?? globalThis.fetch)(current, { signal, redirect: 'manual' });
+    } catch {
+      signal.throwIfAborted();
+      throw registryError('Package download failed', 'ERR_PNPM_META_FETCH_FAIL');
+    }
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get('location');
+      await response.body?.cancel();
+      if (!location || hop === 3) throw registryError('Package download redirect is unsupported', 'ERR_PNPM_META_FETCH_FAIL');
+      let next;
+      try { next = new URL(location, current); } catch { throw registryError('Package download redirect is invalid'); }
+      if (next.protocol !== 'https:' || next.username || next.password)
+        throw registryError('Package download redirect must use HTTPS without credentials');
+      current = next.href;
+      continue;
+    }
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw registryError(`Package download failed (HTTP ${response.status})`, 'ERR_PNPM_META_FETCH_FAIL');
+    }
+    await writeDownload(response, path, options, budget, signal);
+    return;
+  }
+}
+
+async function hashFile(path) {
+  const hash = createHash('sha512');
+  for await (const chunk of createReadStream(path)) hash.update(chunk);
+  return `sha512-${hash.digest('base64')}`;
+}
+
 function checkManifest(expected, actual) {
   for (const field of manifestFields) {
     if (!isDeepStrictEqual(expected[field], actual[field]))
@@ -103,7 +171,12 @@ export async function runProfileOperation(context, args, options) {
     if (!['add', 'remove'].includes(action) || typeof spec !== 'string' ||
         flags.some(flag => flag !== '--save-exact' && !/^--(?:config\.)?registry=/.test(flag)))
       throw registryError('Unsupported OHOS package operation');
-    const parsed = parseRegistrySpec(spec);
+    let parsed, archive;
+    try { parsed = parseRegistrySpec(spec); }
+    catch (error) {
+      if (action !== 'add') throw error;
+      archive = parseArchiveSpec(spec);
+    }
     const registryFlags = flags.filter(flag => /^--(?:config\.)?registry=/.test(flag));
     if (registryFlags.length > 1) throw registryError('Multiple registry arguments are unsupported');
     const registry = registryFlags[0]?.slice(registryFlags[0].indexOf('=') + 1);
@@ -116,6 +189,41 @@ export async function runProfileOperation(context, args, options) {
       delete dependencies[parsed.name];
       tx.writeManifest({ ...manifest, dependencies });
       await emit(`Removed ${parsed.name}; previous files retained until a future process.\n`, 'stdout');
+    } else if (archive) {
+      // A self-contained archive is a one-node graph: download, read its own
+      // manifest, then run the same extraction, checks and publication as a
+      // registry package. The recorded integrity is the archive's own digest;
+      // trust comes from the HTTPS source URL, not from a registry.
+      const resolved = await resolveArchiveSource(archive, { fetchImpl: options.fetchImpl,
+        signal: options.signal, timeoutMs: options.lookupTimeoutMs ?? 30000 });
+      const generation = tx.newGeneration();
+      const budget = { downloaded: 0, expanded: 0 };
+      await emit(`Downloading ${resolved.url}\n`, 'stdout');
+      const archivePath = join(generation, 'archive-0.tgz');
+      await downloadArchive(resolved.url, archivePath, options, budget);
+      const expected = await readArchiveManifest(archivePath, options.signal);
+      const edges = checkArchiveManifest(expected, options.hostPackages);
+      const integrity = await hashFile(archivePath);
+      const extracted = await extractPackage({ archivePath, integrity, stagingRoot: generation,
+        name: expected.name, version: expected.version, signal: options.signal });
+      checkManifest(expected, extracted.manifest);
+      await rm(archivePath);
+      const destination = join(generation, 'package-0', 'node_modules', expected.name);
+      await directory(dirname(destination));
+      await rename(extracted.directory, destination);
+      await syncTree(destination, budget);
+      const node = { id: `${expected.name}@${expected.version}`, name: expected.name,
+        version: expected.version, resolved: resolved.url, integrity, manifest: extracted.manifest,
+        ...edges, directory: relative(generation, destination) };
+      const graph = { schema: 1, root: node.id, nodes: [node] };
+      await writeFile(join(generation, 'lock.json'), JSON.stringify(graph, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+      await syncTree(join(generation, 'lock.json'), budget);
+      await syncTree(generation, budget, true);
+      options.signal?.throwIfAborted();
+      tx.publish(expected.name, destination);
+      Object.defineProperty(dependencies, expected.name, { value: expected.version, enumerable: true, configurable: true });
+      tx.writeManifest({ ...manifest, dependencies });
+      await emit(`Saved ${node.id}; activation remains subject to host validation.\n`, 'stdout');
     } else {
       const client = createRegistry({ registry, fetchImpl: options.fetchImpl,
         signal: options.signal, timeoutMs: options.lookupTimeoutMs ?? 30000 });
